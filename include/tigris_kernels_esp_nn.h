@@ -25,8 +25,8 @@ extern "C" {
 /**
  * Prepare platform-managed ESP-NN workspace.
  *
- * Scans all ops in the plan to compute maximum scratch, depthwise output,
- * asymmetric-padding, and scalar quantization-expansion buffer sizes. On
+ * Scans all ops in the plan to compute maximum scratch, asymmetric-padding
+ * and scalar quantization-expansion buffer sizes. On
  * ESP-IDF it obtains aligned PSRAM workspace and may use otherwise-free
  * internal SRAM for faster Conv scratch.
  * The supplied TiGrIS fast arena is not reduced. Missing optional workspace
@@ -40,7 +40,7 @@ extern "C" {
  * @param plan  Loaded plan (read-only, used to scan op shapes).
  * @param mem   Initialized memory manager (read-only sizing input).
  * @return 0 after a valid scan/setup, -1 for invalid/overflowing metadata or
- *         an unavailable mandatory depthwise output buffer, or -2 when a Conv
+ *         an unavailable quantization-expansion buffer, or -2 when a Conv
  *         or Depthwise weight or bias is not 16-byte aligned. ESP-NN reads
  *         filters in place and computes wrong results from misaligned ones;
  *         the plan buffer has to start on a 16-byte boundary.

@@ -100,6 +100,21 @@ int tigris_accel_row_band(
     int32_t  *in_rows,
     uint16_t *band_pad_top);
 
+/**
+ * Next smaller row band that keeps every band start aligned.
+ *
+ * Halves band and rounds it down to a multiple of the smallest row count
+ * whose rows of row_bytes bytes span a multiple of align bytes, so the bands
+ * of the result split an output that starts aligned into bands that each
+ * start aligned.
+ *
+ * @param align  Alignment in bytes, a power of two.
+ * @return the smaller band; 0 when none keeps the alignment or for invalid
+ *         arguments.
+ */
+int32_t tigris_accel_next_aligned_band(int32_t band, int32_t row_bytes,
+                                       uint32_t align);
+
 /** Extents, pads and data offsets of one Conv or Depthwise adapter call. */
 typedef struct {
     int32_t  in_h;

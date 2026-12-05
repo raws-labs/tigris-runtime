@@ -66,8 +66,6 @@ static int   s_sram_scratch_size = 0; /* SRAM scratch bytes */
 #ifdef __XTENSA__
 static int s_conv_sram = 0, s_conv_psram = 0, s_conv_fallback = 0;
 #endif
-static void *s_dw_out_buf   = NULL;   /* DW output bounce (16-align) */
-static int   s_dw_out_size  = 0;      /* DW output bounce bytes */
 static void *s_pad_buf      = NULL;   /* asymmetric padding pre-pad */
 static int   s_pad_size     = 0;
 static int32_t *s_quant_buf = NULL;   /* scalar-to-per-channel expansion */
@@ -143,15 +141,12 @@ void tigris_esp_nn_deinit(void)
     esp_nn_set_depthwise_conv_scratch_buf(NULL);
     esp_nn_workspace_free(s_scratch_buf);
     esp_nn_workspace_free(s_sram_scratch);
-    esp_nn_workspace_free(s_dw_out_buf);
     esp_nn_workspace_free(s_pad_buf);
     esp_nn_workspace_free(s_quant_buf);
     s_scratch_buf = NULL;
     s_scratch_size = 0;
     s_sram_scratch = NULL;
     s_sram_scratch_size = 0;
-    s_dw_out_buf = NULL;
-    s_dw_out_size = 0;
     s_pad_buf = NULL;
     s_pad_size = 0;
     s_quant_buf = NULL;
@@ -247,7 +242,6 @@ int tigris_esp_nn_prepare(
     tigris_esp_nn_deinit();
 
     int max_scratch = 0;
-    int max_dw_out  = 0;
     int max_pad     = 0;
     int max_quant_channels = 0;
 
@@ -348,10 +342,10 @@ int tigris_esp_nn_prepare(
             int IH = x_shape[1], IW = x_shape[2], C = x_shape[3];
             int OH = y_shape[1], OW = y_shape[2], OC = y_shape[3];
 
-            /* Band height the bounce buffer is sized for. adapt_depthwise
-             * splits every call into row bands that fit the buffer and the
-             * scratch, so this is a size policy, not a bound on what the
-             * executor passes: a spilling stage still runs at full height. */
+            /* Band height the scratch is sized for. adapt_depthwise splits
+             * every call into row bands that fit the scratch, so this is a
+             * size policy, not a bound on what the executor passes: a
+             * spilling stage still runs at full height. */
             int tile_oh = OH;
             if (plan->header->num_stages > 1 && OH > 1) {
                 /* Size an output band beside its input using their separate channel counts. */
@@ -375,16 +369,11 @@ int tigris_esp_nn_prepare(
             int s = esp_nn_get_depthwise_conv_scratch_size(&id, &fd, &od, &dp);
             max_scratch = MAX(max_scratch, s);
             max_quant_channels = MAX(max_quant_channels, OC);
-
-            /* DW output bounce buffer: ee.vst.128.xp needs 16-byte alignment.
-             * At least one full-width row of every depthwise op. */
-            max_dw_out = MAX(max_dw_out, tile_oh * OW * OC);
         }
     }
 
     /* Round each sub-region up to 16-byte multiples so that
      * consecutive regions maintain 16-byte alignment. */
-    uint32_t dw_aligned  = (uint32_t)((max_dw_out  + 15) & ~15);
     uint32_t pad_aligned = (uint32_t)((max_pad     + 15) & ~15);
     if (max_quant_channels < 0 ||
         (uint32_t)max_quant_channels >
@@ -402,11 +391,6 @@ int tigris_esp_nn_prepare(
     #define ESP_NN_ALLOC(sz) aligned_alloc(16, (sz))
 #endif
 
-    if (dw_aligned > 0) {
-        s_dw_out_buf = ESP_NN_ALLOC(dw_aligned);
-        if (!s_dw_out_buf) goto fail;
-        s_dw_out_size = (int)dw_aligned;
-    }
     if (pad_aligned > 0) {
         s_pad_buf  = ESP_NN_ALLOC(pad_aligned);
         /* Allocation failure is non-fatal: adapt_conv2d verifies this exact
@@ -658,25 +642,26 @@ static int adapt_depthwise_conv2d(
     params.out_offset = out_qp ? out_qp->zero_point : 0;
     params.activation = (act_params_t){ .min = op->act_min, .max = op->act_max };
 
-    if (!s_dw_out_buf || OH <= 0 || OW <= 0)
+    /* ESP-NN stores the output with 16-byte vector stores, so it writes in
+     * place only from a 16-byte-aligned address; s8_ref runs an op whose
+     * output starts anywhere else. */
+    const void *out = Y;
+    if (OH <= 0 || OW <= 0 || OC <= 0 || ((uintptr_t)out & 15u) != 0u)
         return -99;
 
-    /* The output goes through the 16-byte-aligned bounce buffer, and the
-     * vendor scratch requirement grows with the call's extent. Split the call
-     * into row bands that fit both, halving the band until they do; every
-     * band is checked before the first write, and if a single row does not
-     * fit, s8_ref runs the op instead. */
+    /* The vendor scratch requirement grows with the call's extent. Split the
+     * call into row bands that fit it, halving the band until they do; each
+     * smaller band keeps every band start 16-byte aligned. Every band is
+     * checked before the first write, and if none fits, s8_ref runs the op
+     * instead. */
     const int row_bytes = OW * OC;
-    int band = s_dw_out_size / row_bytes;
-    if (band > OH)
-        band = OH;
+    int band = OH;
     while (band > 0 && !dw_bands_fit(IH, IW, C, OC, OH, OW, band,
                                      &filter_dims, &params))
-        band = (band > 1) ? band / 2 : 0;
+        band = (int)tigris_accel_next_aligned_band(band, row_bytes, 16u);
     if (band <= 0)
         return -99;
 
-    int8_t *dw_Y = (int8_t *)s_dw_out_buf;
     const uint16_t pad_top = (uint16_t)params.padding.height;
     for (int o0 = 0; o0 < OH; o0 += band) {
         int rows = (OH - o0 < band) ? OH - o0 : band;
@@ -690,9 +675,8 @@ static int adapt_depthwise_conv2d(
         output_dims.height = rows;
         params.padding.height = band_pad;
         esp_nn_depthwise_conv_s8(&input_dims, X + in_start * IW * C,
-                                 &filter_dims, W, B, &output_dims, dw_Y,
-                                 &params, &quant);
-        memcpy(Y + o0 * row_bytes, dw_Y, (size_t)rows * (size_t)row_bytes);
+                                 &filter_dims, W, B, &output_dims,
+                                 Y + o0 * row_bytes, &params, &quant);
     }
     return 0;
 }

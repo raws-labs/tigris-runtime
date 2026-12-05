@@ -366,6 +366,44 @@ static void test_esp_asymmetric_pad_workspace_policy(void)
                    0, "padded byte-count overflow fails closed");
 }
 
+/* Every band of a smaller band count must start at a multiple of the
+ * alignment when the output starts aligned. */
+static void test_next_aligned_band(void)
+{
+    printf("  test_next_aligned_band...\n");
+
+    /* 3 x 24 channels = 72 bytes per row: two rows span 144 = 9 x 16. */
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(10, 72, 16u), 4,
+                   "halved band rounds down to whole aligned row pairs");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(4, 72, 16u), 2,
+                   "an aligned band halves to the next aligned band");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(2, 72, 16u), 0,
+                   "a single 72-byte row would leave a band unaligned");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(9, 64, 16u), 4,
+                   "rows of a multiple of 16 bytes halve plainly");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(40, 7, 16u), 16,
+                   "odd row width needs bands of 16 rows");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(16, 7, 16u), 0,
+                   "no smaller band of 7-byte rows stays aligned");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(1, 64, 16u), 0,
+                   "a single row has no smaller band");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(8, 0, 16u), 0,
+                   "empty rows fail closed");
+    TEST_ASSERT_EQ(tigris_accel_next_aligned_band(8, 64, 12u), 0,
+                   "alignment that is not a power of two fails closed");
+
+    for (int32_t row_bytes = 1; row_bytes <= 200; row_bytes++) {
+        for (int32_t band = 2; band <= 64; band++) {
+            int32_t next = tigris_accel_next_aligned_band(band, row_bytes, 16u);
+            TEST_ASSERT(next >= 0 && next <= band / 2,
+                        "next band is at most half the band");
+            if (next > 0)
+                TEST_ASSERT_EQ((next * row_bytes) % 16, 0,
+                               "every band of the next band starts aligned");
+        }
+    }
+}
+
 /* Column-reduced window op with the vendor padding convention: output row r
  * reads input rows r*stride - pad_top + k, k < kernel; rows outside [0, in_h)
  * are padding. Row sums are position-weighted so a shifted window cannot pass
@@ -1101,6 +1139,7 @@ int main(void)
     test_every_tile_kind_routes();
     test_esp_asymmetric_pad_workspace_policy();
     test_row_band_matches_unsplit_op();
+    test_next_aligned_band();
     test_tile_view();
     test_channel_quant();
 

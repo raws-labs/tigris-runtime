@@ -984,6 +984,46 @@ static void test_gelu_s8(void)
     TEST_ASSERT(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL) != 0, "missing GELU options");
 }
 
+/* HardSigmoid with alpha 0.5 and beta 0.5 at input and output scale 0.25:
+ * an odd code c lands on (c + 4) / 2, a tie, so the plan's quantization rule
+ * picks the result. Codes 8 and -8 reach the clamps at 1 and 0. */
+static void test_hard_sigmoid_s8(void)
+{
+    printf("  test_hard_sigmoid_s8...\n");
+    const int8_t x[] = {1, 3, -1, -3, 8, -8, 0};
+    const int8_t even[] = {2, 4, 2, 0, 4, 0, 2};
+    const int8_t away[] = {3, 4, 2, 1, 4, 0, 2};
+    for (int ties_even = 0; ties_even < 2; ties_even++) {
+        plan_reset();
+        tigris_plan_t plan;
+        test_header.version = TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE;
+        test_header.flags = ties_even ? TIGRIS_FLAG_QUANTIZE_TIES_EVEN : 0u;
+        uint16_t in_qp = add_quant_param(0.25f, 0, 1, NULL, NULL);
+        uint16_t out_qp = add_quant_param(0.25f, 0, 1, NULL, NULL);
+        int32_t shape[] = {1, 7};
+        uint16_t t_x = add_tensor(&plan, "x", shape, 2, 3, 7, in_qp);
+        uint16_t t_y = add_tensor(&plan, "y", shape, 2, 3, 7, out_qp);
+        one_op_s8(&plan, TIGRIS_OP_HARD_SIGMOID, &t_x, 1, &t_y, 1, TIGRIS_NO_WEIGHT);
+        float params[2] = {0.5f, 0.5f};
+        tigris_op_attribute_t attr = {0, TIGRIS_OP_ATTR_HARD_SIGMOID, sizeof(params), 0};
+        plan.op_attributes = &attr;
+        plan.op_attribute_data = (const uint8_t *)params;
+        plan.num_op_attributes = 1;
+
+        void *ptrs[MAX_TENSORS]; uint8_t fast[256], slow[16]; tigris_mem_t mem;
+        tigris_mem_init(&mem, ptrs, test_header.num_tensors, fast, sizeof(fast), slow, sizeof(slow));
+        tigris_mem_alloc_fast(&mem, t_x, 7); memcpy(ptrs[t_x], x, sizeof(x));
+        tigris_mem_alloc_fast(&mem, t_y, 7);
+        TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL), 0,
+                       "hard_sigmoid_s8 returns 0");
+        for (int i = 0; i < 7; i++)
+            TEST_ASSERT_EQ(((int8_t *)ptrs[t_y])[i], ties_even ? even[i] : away[i],
+                           "HardSigmoid table rounds as the plan states");
+        plan.num_op_attributes = 0;
+        TEST_ASSERT(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL) != 0,
+                    "missing HardSigmoid parameters");
+    }
+}
 
 /* HardSwish: x * relu6(x + 3) / 6 through the LUT. Real inputs -4, -1, 0, 2, 4
  * at scale 0.1 give 0, -1/3, 0, 5/3, 4; at output scale 0.05 that is 0, -7,
@@ -2451,6 +2491,7 @@ int main(void)
     test_per_channel_binary_s8();
     test_tanh_s8();
     test_gelu_s8();
+    test_hard_sigmoid_s8();
     test_softmax_s8();
     test_conv1d_s8();
     test_reduce_mean_s8();

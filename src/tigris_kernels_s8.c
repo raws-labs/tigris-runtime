@@ -2103,6 +2103,31 @@ static TIGRIS_KERNEL_NOINLINE int kern_gelu_s8(
     return 0;
 }
 
+/* HardSigmoid via a 256-entry LUT: each code dequantized, mapped in float32
+ * and quantized as the plan's quantization rule states, as ONNX
+ * DequantizeLinear, HardSigmoid and QuantizeLinear compute it. */
+static TIGRIS_KERNEL_NOINLINE int kern_hard_sigmoid_s8(
+    const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
+    tigris_mem_t *mem)
+{
+    const uint16_t *ins = tigris_op_inputs(plan, op);
+    const uint16_t *outs = tigris_op_outputs(plan, op);
+    const tigris_quant_param_t *iq = tigris_tensor_quant(plan, &plan->tensors[ins[0]]);
+    const tigris_quant_param_t *oq = tigris_tensor_quant(plan, &plan->tensors[outs[0]]);
+    float params[2];
+    if (iq == NULL || oq == NULL || tigris_hard_sigmoid_params(plan, op_index, params) < 0)
+        return -1;
+    const bool even = tigris_plan_quantizes_ties_even(plan);
+    int8_t lut[256];
+    for (int32_t i = -128; i <= 127; i++) {
+        float y = tigris_hard_sigmoid((float)(i - iq->zero_point) * iq->scale, params);
+        lut[(uint8_t)(int8_t)i] = even ? tigris_quantize_value_even(y, oq)
+                                       : tigris_quantize_value(y, oq);
+    }
+    lut_apply_s8(plan, op, mem, lut);
+    return 0;
+}
+
 /* Softmax over the final tensor dimension.  The binary plan format does not
  * carry a Softmax axis attribute; the compiler's supported quantized graphs
  * use ONNX's default/final-axis form.  Keep this scalar reference path for
@@ -2906,6 +2931,9 @@ int tigris_dispatch_kernel_s8(
 #endif
 #if TIGRIS_KERNEL_S8_GELU
     case TIGRIS_OP_GELU: return kern_gelu_s8(plan, op, op_index, mem);
+#endif
+#if TIGRIS_KERNEL_S8_HARD_SIGMOID
+    case TIGRIS_OP_HARD_SIGMOID: return kern_hard_sigmoid_s8(plan, op, op_index, mem);
 #endif
 #if TIGRIS_KERNEL_S8_TANH
     case TIGRIS_OP_TANH: return kern_float_lut_s8(plan, op, mem, tanhf, 0);

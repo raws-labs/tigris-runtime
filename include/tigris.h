@@ -169,7 +169,9 @@ static inline uint32_t tigris_dtype_size(uint8_t dtype)
  * score threshold, IoU threshold and the y, x, h, w scales. */
 #define TIGRIS_OP_ATTR_GELU_APPROXIMATE 19 /* uint8 exact (0) or tanh approximation (1) */
 #define TIGRIS_OP_ATTR_TABLE_SHAPE    20 /* int32 extents of a constant Gather data operand */
-#define TIGRIS_OP_ATTR_MAX            20
+#define TIGRIS_OP_ATTR_GRU            21 /* int32 time_major (0/1), int32 linear_before_reset (0/1) */
+#define TIGRIS_OP_ATTR_HARD_SIGMOID   22 /* float32 alpha, then beta */
+#define TIGRIS_OP_ATTR_MAX            22
 
 /* Working memory DetectionPostProcess takes in its last output, for `boxes`
  * anchors, `detections` results and `candidates` scores kept across classes:
@@ -314,7 +316,9 @@ typedef enum {
     TIGRIS_OP_SVDF                       = 85,
     /* Sequence, hidden state and cell state in; hidden sequence and both
      * states out. Constants: input weights, recurrent weights and biases of
-     * gates i, f, c, o, twelve in all. */
+     * gates i, f, c, o, twelve in all. A float32 LSTM with the sequence as its
+     * only input keeps no state between runs: it starts from two more
+     * constants, the initial hidden and cell state, or from zero without. */
     TIGRIS_OP_LSTM                       = 86,
     /* A one-element bool condition, then operands; runs the then or the else
      * subgraph on copies of the operands and copies its results out. */
@@ -336,6 +340,18 @@ typedef enum {
      * control-flow subgraph in an int8 plan. */
     TIGRIS_OP_DEQUANTIZE                 = 91,
     TIGRIS_OP_GELU                       = 92,
+    /* Float32 GRU, as ONNX defines it, forward with Sigmoid and Tanh gates:
+     * the sequence [batch, steps, features] ([steps, batch, features] when time
+     * major) in; the hidden sequence in the same order when there are three
+     * outputs, the final hidden state [batch, hidden] and working memory
+     * [batch, 2 * hidden] out. Constants: weights [3 * hidden, features],
+     * recurrent weights [3 * hidden, hidden] and biases [6 * hidden] of gates
+     * z, r, h, then the initial hidden state [batch, hidden], zero when absent. */
+    TIGRIS_OP_GRU                        = 93,
+    /* max(0, min(1, alpha * x + beta)), as ONNX HardSigmoid. An int8 entry
+     * dequantizes the code, computes it in float32 and quantizes the result
+     * as TIGRIS_FLAG_QUANTIZE_TIES_EVEN states. */
+    TIGRIS_OP_HARD_SIGMOID               = 94,
     TIGRIS_OP_UNKNOWN           = 255,
 } tigris_op_type_t;
 

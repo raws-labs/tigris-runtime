@@ -576,11 +576,19 @@ int tigris_op_independent_band(const tigris_plan_t *plan, const tigris_op_t *op,
            metadata[row] == 0 && metadata[in->ndim + row] == shape[row];
 }
 
-/* The band mode an SVDF or LSTM defines for itself: its batch. */
+/* Whether an operator is an SVDF, LSTM or GRU, which band along their batch. */
+static int recurrent_op(const tigris_op_t *op)
+{
+    return op->op_type == TIGRIS_OP_SVDF || op->op_type == TIGRIS_OP_LSTM ||
+           op->op_type == TIGRIS_OP_GRU;
+}
+
+/* The band mode an SVDF, LSTM or GRU defines for itself: its batch. */
 static int recurrent_band_mode(const tigris_plan_t *plan, uint16_t index, const tigris_op_t *op)
 {
     if (op->op_type == TIGRIS_OP_SVDF) return TIGRIS_BAND_BATCH;
-    const uint8_t *params = tigris_op_attribute_data(plan, index, TIGRIS_OP_ATTR_LSTM, NULL);
+    const uint8_t *params = tigris_op_attribute_data(
+        plan, index, op->op_type == TIGRIS_OP_GRU ? TIGRIS_OP_ATTR_GRU : TIGRIS_OP_ATTR_LSTM, NULL);
     int32_t time_major = 0;
     if (params) memcpy(&time_major, params, sizeof(time_major));
     return time_major ? TIGRIS_BAND_TIME_MAJOR_BATCH : TIGRIS_BAND_BATCH;
@@ -642,7 +650,7 @@ static int derived_band_mode(const tigris_plan_t *plan, const tigris_stage_t *st
         }
         if (best_cost != UINT64_MAX) return mode;
     }
-    if (op->op_type == TIGRIS_OP_SVDF || op->op_type == TIGRIS_OP_LSTM)
+    if (recurrent_op(op))
         return recurrent_band_mode(plan, index, op);
     return !tigris_op_independent_band(plan, op, index, TIGRIS_BAND_LEADING) &&
         tigris_op_independent_band(plan, op, index, TIGRIS_BAND_TRAILING) ?
@@ -656,9 +664,10 @@ static int32_t leading_band_rows(const tigris_plan_t *plan, const tigris_stage_t
     if (!leading_band_stage(plan, stage)) return 0;
     uint16_t index = tigris_stage_ops(plan, stage)[0];
     const tigris_op_t *op = &plan->ops[index];
-    if (op->op_type == TIGRIS_OP_SVDF || op->op_type == TIGRIS_OP_LSTM) {
-        if (op->num_inputs != stage->inputs_count || op->num_outputs != stage->outputs_count ||
-            mode != recurrent_band_mode(plan, index, op))
+    if (recurrent_op(op)) {
+        /* Every operand is a stage input. A result no later stage reads, as a
+         * GRU's working memory, is held a band at a time like the others. */
+        if (op->num_inputs != stage->inputs_count || mode != recurrent_band_mode(plan, index, op))
             return 0;
         int32_t rows = 0;
         for (uint8_t i = 0; i < op->num_inputs + op->num_outputs; i++) {
@@ -704,7 +713,7 @@ int32_t tigris_stage_leading_band(const tigris_plan_t *plan, const tigris_stage_
     if (rows == 0) return 0;
     uint16_t index = tigris_stage_ops(plan, stage)[0];
     const tigris_op_t *op = &plan->ops[index];
-    if (op->op_type == TIGRIS_OP_SVDF || op->op_type == TIGRIS_OP_LSTM) return rows;
+    if (recurrent_op(op)) return rows;
     const tigris_tensor_t *in = &plan->tensors[tigris_op_inputs(plan, op)[0]];
     const int32_t *shape = tigris_tensor_shape(plan, in);
     /* Preserve the meaning of existing matrix-row and height records. A rank-2

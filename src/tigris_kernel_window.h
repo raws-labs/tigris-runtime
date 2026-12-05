@@ -97,6 +97,20 @@ int tigris_concat_geometry(const tigris_plan_t *plan, const tigris_op_t *op,
 int tigris_float_attribute(const tigris_plan_t *plan, uint16_t op_index,
                            uint8_t type, float *value);
 
+/** Reads a HardSigmoid's alpha and beta into `params`. Returns 0, or -1 when
+ * the attribute is missing or not two floats. */
+int tigris_hard_sigmoid_params(const tigris_plan_t *plan, uint16_t op_index,
+                               float params[2]);
+
+/** max(0, min(1, alpha * x + beta)) for `params` alpha and beta. */
+static inline float tigris_hard_sigmoid(float x, const float params[2])
+{
+    float value = params[0] * x + params[1];
+    if (value > 1.0f) value = 1.0f;
+    if (value < 0.0f) value = 0.0f;
+    return value;
+}
+
 /** GELU of x: the tanh approximation when `approximate` is not 0, else the
  * exact form through erfc. */
 static inline float tigris_gelu(float x, uint8_t approximate)

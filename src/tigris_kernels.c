@@ -180,6 +180,18 @@ int tigris_float_attribute(const tigris_plan_t *plan, uint16_t op_index,
     return 1;
 }
 
+/* Declared in tigris_kernel_window.h, shared with the int8 kernels. */
+int tigris_hard_sigmoid_params(const tigris_plan_t *plan, uint16_t op_index,
+                               float params[2])
+{
+    uint8_t length = 0;
+    const uint8_t *raw = tigris_op_attribute_data(
+        plan, op_index, TIGRIS_OP_ATTR_HARD_SIGMOID, &length);
+    if (!raw || length != 2u * sizeof(float)) return -1;
+    memcpy(params, raw, 2u * sizeof(float));
+    return 0;
+}
+
 /* Kernels */
 
 static int kern_conv2d(
@@ -538,6 +550,20 @@ static int kern_hardswish(
         if (gate > 6.0f) gate = 6.0f;
         Y[i] = X[i] * gate / 6.0f;
     }
+    return 0;
+}
+
+static int kern_hard_sigmoid(
+    const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
+    tigris_mem_t *mem)
+{
+    float params[2];
+    if (tigris_hard_sigmoid_params(plan, op_index, params) < 0) return -1;
+    const float *X;
+    float *Y;
+    uint32_t n = pointwise_f32_begin(plan, op, mem, &X, &Y);
+    for (uint32_t i = 0; i < n; i++)
+        Y[i] = tigris_hard_sigmoid(X[i], params);
     return 0;
 }
 
@@ -2907,15 +2933,20 @@ static float lstm_gate_f32(const float *w_in, const float *w_rec, const float *b
  * step, gates i, f, c, o from the input and the previous hidden state, the
  * cell f * c + i * g, clipped when a clip is set, and the hidden state
  * tanh(c) * o. Each step's hidden state is written to its output row first and
- * becomes the state once every unit has read the previous one. */
+ * becomes the state once every unit has read the previous one. The states
+ * start from the state inputs, or without them from the initial constants or
+ * zero. */
 static int kern_lstm_f32(const tigris_plan_t *plan, const tigris_op_t *op,
                          uint16_t op_index, tigris_mem_t *mem)
 {
     const uint16_t *ins = tigris_op_inputs(plan, op);
     const uint16_t *outs = tigris_op_outputs(plan, op);
+    const uint8_t stateful = op->num_inputs == 3u ? 1u : 0u;
     const float *x = (const float *)tigris_mem_tensor_ptr(mem, ins[0]);
-    const float *h_in = (const float *)tigris_mem_tensor_ptr(mem, ins[1]);
-    const float *c_in = (const float *)tigris_mem_tensor_ptr(mem, ins[2]);
+    const float *h_in = stateful ? (const float *)tigris_mem_tensor_ptr(mem, ins[1]) :
+                        (const float *)tigris_op_constant(plan, op_index, 12u);
+    const float *c_in = stateful ? (const float *)tigris_mem_tensor_ptr(mem, ins[2]) :
+                        (const float *)tigris_op_constant(plan, op_index, 13u);
     float *y = (float *)tigris_mem_tensor_ptr(mem, outs[0]);
     float *h = (float *)tigris_mem_tensor_ptr(mem, outs[1]);
     float *c = (float *)tigris_mem_tensor_ptr(mem, outs[2]);
@@ -2925,7 +2956,8 @@ static int kern_lstm_f32(const tigris_plan_t *plan, const tigris_op_t *op,
         w[k] = (const float *)tigris_op_constant(plan, op_index, k);
         if (!w[k]) return -1;
     }
-    if (!x || !h_in || !c_in || !y || !h || !c || !params)
+    if (!x || (stateful && !h_in) || ((h_in == NULL) != (c_in == NULL)) || !y || !h || !c ||
+        !params)
         return -1;
     int32_t time_major;
     float clip;
@@ -2937,8 +2969,15 @@ static int kern_lstm_f32(const tigris_plan_t *plan, const tigris_op_t *op,
     const size_t batch = mem->tile.active ? (size_t)mem->tile.out_h :
                          (size_t)(time_major ? xs[1] : xs[0]);
     const size_t features = (size_t)xs[2], units = (size_t)ys[2];
-    memmove(h, h_in, batch * units * sizeof(float));
-    memmove(c, c_in, batch * units * sizeof(float));
+    /* A band reads its rows of the initial constants; state inputs come banded. */
+    const size_t origin = (!stateful && mem->tile.active) ? (size_t)mem->tile.out_row_origin : 0u;
+    if (h_in) {
+        memmove(h, h_in + origin * units, batch * units * sizeof(float));
+        memmove(c, c_in + origin * units, batch * units * sizeof(float));
+    } else {
+        memset(h, 0, batch * units * sizeof(float));
+        memset(c, 0, batch * units * sizeof(float));
+    }
     for (size_t b = 0; b < batch; b++) {
         float *hb = h + b * units, *cb = c + b * units;
         for (size_t t = 0; t < steps; t++) {
@@ -2959,6 +2998,88 @@ static int kern_lstm_f32(const tigris_plan_t *plan, const tigris_op_t *op,
                 yt[u] = tanhf(carried) * o;
             }
             memcpy(hb, yt, units * sizeof(float));
+        }
+    }
+    return 0;
+}
+
+/* Row u of the product of the [rows, width] weights w with v, plus the bias. */
+static float gru_projection_f32(const float *w, const float *v, size_t width, size_t u,
+                                const float *bias)
+{
+    float sum = bias ? bias[u] : 0.0f;
+    for (size_t k = 0; k < width; k++)
+        sum += w[u * width + k] * v[k];
+    return sum;
+}
+
+/* Forward GRU as ONNX defines it, gates z, r, h: z and r are the logistic of
+ * the input and recurrent projections with both biases, the candidate the tanh
+ * of the input projection plus the recurrent one, taken of r * h before the
+ * product (linear_before_reset 0) or multiplied by r after it (1), and the next
+ * state (1 - z) * candidate + z * h. Per batch row, the working memory holds
+ * the previous state and r * h, so the state is written in place. */
+static int kern_gru_f32(const tigris_plan_t *plan, const tigris_op_t *op,
+                        uint16_t op_index, tigris_mem_t *mem)
+{
+    const uint16_t *ins = tigris_op_inputs(plan, op);
+    const uint16_t *outs = tigris_op_outputs(plan, op);
+    const uint8_t first = op->num_outputs == 3u ? 1u : 0u;
+    const float *x = (const float *)tigris_mem_tensor_ptr(mem, ins[0]);
+    float *y = first ? (float *)tigris_mem_tensor_ptr(mem, outs[0]) : NULL;
+    float *h = (float *)tigris_mem_tensor_ptr(mem, outs[first]);
+    float *work = (float *)tigris_mem_tensor_ptr(mem, outs[first + 1u]);
+    const float *w = (const float *)tigris_op_constant(plan, op_index, 0u);
+    const float *r = (const float *)tigris_op_constant(plan, op_index, 1u);
+    const float *b = (const float *)tigris_op_constant(plan, op_index, 2u);
+    const float *initial = (const float *)tigris_op_constant(plan, op_index, 3u);
+    const uint8_t *params = tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_GRU, NULL);
+    if (!x || (first && !y) || !h || !work || !w || !r || !b || !params)
+        return -1;
+    int32_t time_major, before_reset;
+    memcpy(&time_major, params, sizeof(time_major));
+    memcpy(&before_reset, params + 4, sizeof(before_reset));
+    const int32_t *xs = tigris_tensor_shape(plan, &plan->tensors[ins[0]]);
+    const int32_t *hs = tigris_tensor_shape(plan, &plan->tensors[outs[first]]);
+    const size_t steps = (size_t)(time_major ? xs[0] : xs[1]);
+    const size_t batch = mem->tile.active ? (size_t)mem->tile.out_h :
+                         (size_t)(time_major ? xs[1] : xs[0]);
+    const size_t origin = mem->tile.active ? (size_t)mem->tile.out_row_origin : 0u;
+    const size_t features = (size_t)xs[2], units = (size_t)hs[1];
+    const float *wz = w, *wr = w + units * features, *wh = w + 2u * units * features;
+    const float *rz = r, *rr = r + units * units, *rh = r + 2u * units * units;
+    for (size_t n = 0; n < batch; n++) {
+        float *hb = h + n * units, *previous = work + n * 2u * units, *reset = previous + units;
+        if (initial)
+            memcpy(hb, initial + (origin + n) * units, units * sizeof(float));
+        else
+            memset(hb, 0, units * sizeof(float));
+        for (size_t t = 0; t < steps; t++) {
+            const size_t row = time_major ? t * batch + n : n * steps + t;
+            const float *xt = x + row * features;
+            memcpy(previous, hb, units * sizeof(float));
+            if (!before_reset)
+                for (size_t u = 0; u < units; u++)
+                    reset[u] = logistic_f32(gru_projection_f32(wr, xt, features, u, b + units) +
+                                            gru_projection_f32(rr, previous, units, u, b + 4u * units)) *
+                               previous[u];
+            for (size_t u = 0; u < units; u++) {
+                const float z = logistic_f32(gru_projection_f32(wz, xt, features, u, b) +
+                                             gru_projection_f32(rz, previous, units, u, b + 3u * units));
+                float candidate = gru_projection_f32(wh, xt, features, u, b + 2u * units);
+                if (before_reset) {
+                    const float gate = logistic_f32(
+                        gru_projection_f32(wr, xt, features, u, b + units) +
+                        gru_projection_f32(rr, previous, units, u, b + 4u * units));
+                    candidate += gate * gru_projection_f32(rh, previous, units, u, b + 5u * units);
+                } else {
+                    candidate += gru_projection_f32(rh, reset, units, u, b + 5u * units);
+                }
+                candidate = tanhf(candidate);
+                hb[u] = (1.0f - z) * candidate + z * previous[u];
+            }
+            if (y)
+                memcpy(y + row * units, hb, units * sizeof(float));
         }
     }
     return 0;
@@ -3205,6 +3326,9 @@ int tigris_dispatch_kernel(
 #if TIGRIS_KERNEL_F32_GELU
     case TIGRIS_OP_GELU: return kern_gelu(plan, op, op_index, mem);
 #endif
+#if TIGRIS_KERNEL_F32_HARD_SIGMOID
+    case TIGRIS_OP_HARD_SIGMOID: return kern_hard_sigmoid(plan, op, op_index, mem);
+#endif
 #if TIGRIS_KERNEL_F32_ERF
     case TIGRIS_OP_ERF: return kern_erf(plan, op, mem);
 #endif
@@ -3306,6 +3430,9 @@ int tigris_dispatch_kernel(
 #endif
 #if TIGRIS_KERNEL_F32_LSTM
     case TIGRIS_OP_LSTM: return kern_lstm_f32(plan, op, op_index, mem);
+#endif
+#if TIGRIS_KERNEL_F32_GRU
+    case TIGRIS_OP_GRU: return kern_gru_f32(plan, op, op_index, mem);
 #endif
 #if TIGRIS_KERNEL_F32_QUANTIZE
     case TIGRIS_OP_QUANTIZE: return tigris_quantize_execute(plan, op, mem);

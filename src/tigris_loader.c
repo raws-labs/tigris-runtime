@@ -682,7 +682,10 @@ static tigris_error_t validate_contract_svdf(const tigris_plan_t *plan,
  * major), hidden and cell state [batch, units] in; the hidden sequence and
  * both states out. Weights [units, features] then [units, units], four of
  * each, and four biases [units]. Float32 throughout, or int8 sequence and
- * hidden state with an int16 cell, int8 weights and int32 biases. */
+ * hidden state with an int16 cell, int8 weights and int32 biases. A float32
+ * Lstm may take the sequence alone and keep no state: its states out are
+ * plain tensors, and two more constants [batch, units], when listed, hold the
+ * initial hidden and cell state. */
 static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
                                          const tigris_op_t *op, uint16_t op_index)
 {
@@ -690,8 +693,7 @@ static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
     const uint8_t *params = tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_LSTM, &len);
     uint8_t constants_len = 0u;
     if (!op_has_no_weights(op) || !params ||
-        !tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_CONSTANTS, &constants_len) ||
-        constants_len != 24u)
+        !tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_CONSTANTS, &constants_len))
         return TIGRIS_ERR_BAD_OPERATOR;
     const uint16_t *ins = tigris_op_inputs(plan, op);
     const uint16_t *outs = tigris_op_outputs(plan, op);
@@ -700,7 +702,10 @@ static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
     int32_t time_major;
     memcpy(&time_major, params, sizeof(time_major));
     const int quantized = x->dtype == 3u;
-    if (x->ndim != 3u || y->ndim != 3u || (x->dtype != 1u && !quantized) || y->dtype != x->dtype ||
+    const int stateful = op->num_inputs == 3u;
+    if ((stateful ? constants_len != 24u : (op->num_inputs != 1u || quantized ||
+                                            (constants_len != 24u && constants_len != 28u))) ||
+        x->ndim != 3u || y->ndim != 3u || (x->dtype != 1u && !quantized) || y->dtype != x->dtype ||
         len != (quantized ? 112u : 8u) ||
         (quantized && (!tigris_tensor_quant(plan, x) || !tigris_tensor_quant(plan, &plan->tensors[ins[1]]))))
         return TIGRIS_ERR_BAD_OPERATOR;
@@ -723,22 +728,72 @@ static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
     if (xs[0] != ys[0] || xs[1] != ys[1])
         return TIGRIS_ERR_BAD_OPERATOR;
     for (uint8_t i = 1u; i < 3u; i++) {
-        const tigris_tensor_t *held = &plan->tensors[ins[i]];
         const tigris_tensor_t *kept = &plan->tensors[outs[i]];
+        const tigris_tensor_t *held = stateful ? &plan->tensors[ins[i]] : kept;
         const int32_t *hs = tigris_tensor_shape(plan, held);
         const uint8_t dtype = quantized ? (i == 1u ? 3u : 5u) : 1u;
         if (held->ndim != 2u || held->dtype != dtype || hs[0] != batch || hs[1] != units ||
-            (held->flags & TIGRIS_TENSOR_STATE) == 0u || (kept->flags & TIGRIS_TENSOR_STATE) == 0u ||
+            (stateful && ((held->flags & TIGRIS_TENSOR_STATE) == 0u ||
+                          (kept->flags & TIGRIS_TENSOR_STATE) == 0u)) ||
             kept->dtype != dtype || !tigris_tensor_shapes_equal(plan, held, kept))
             return TIGRIS_ERR_BAD_OPERATOR;
     }
-    for (uint8_t k = 0u; k < 12u; k++) {
-        const uint64_t columns = k < 4u ? (uint64_t)xs[2] : (k < 8u ? (uint64_t)units : 1u);
+    for (uint8_t k = 0u; k < constants_len / 2u; k++) {
+        const uint64_t columns = k < 4u ? (uint64_t)xs[2] :
+                                 (k < 8u || k >= 12u ? (uint64_t)units : 1u);
+        const uint64_t rows = k >= 12u ? (uint64_t)batch : (uint64_t)units;
         const uint64_t element = (quantized && k < 8u) ? 1u : 4u;
-        if (!weight_size_is(plan, constant_index(plan, op_index, k),
-                            (uint64_t)units * columns * element))
+        if (!weight_size_is(plan, constant_index(plan, op_index, k), rows * columns * element))
             return TIGRIS_ERR_BAD_OPERATOR;
     }
+    return TIGRIS_OK;
+}
+
+/* Gru: float32 sequence [batch, steps, features] ([steps, batch, features]
+ * when time major) in; the hidden sequence in the same order when there are
+ * three outputs, the hidden state [batch, hidden] and working memory [batch,
+ * 2 * hidden] out. Weights [3 * hidden, features] and [3 * hidden, hidden],
+ * biases [6 * hidden], then optionally the initial state [batch, hidden]. There
+ * is no int8 Gru. */
+static tigris_error_t validate_contract_gru(const tigris_plan_t *plan,
+                                         const tigris_op_t *op, uint16_t op_index)
+{
+    const uint8_t *params = tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_GRU, NULL);
+    uint8_t constants_len = 0u;
+    if (!op_has_no_weights(op) || !params ||
+        !tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_CONSTANTS, &constants_len) ||
+        (constants_len != 6u && constants_len != 8u))
+        return TIGRIS_ERR_BAD_OPERATOR;
+    const uint16_t *ins = tigris_op_inputs(plan, op);
+    const uint16_t *outs = tigris_op_outputs(plan, op);
+    const uint8_t first = op->num_outputs == 3u ? 1u : 0u;
+    const tigris_tensor_t *x = &plan->tensors[ins[0]];
+    const tigris_tensor_t *h = &plan->tensors[outs[first]];
+    const tigris_tensor_t *work = &plan->tensors[outs[first + 1u]];
+    if (x->ndim != 3u || x->dtype != 1u || h->ndim != 2u || h->dtype != 1u ||
+        work->ndim != 2u || work->dtype != 1u)
+        return TIGRIS_ERR_BAD_OPERATOR;
+    int32_t time_major;
+    memcpy(&time_major, params, sizeof(time_major));
+    const int32_t *xs = tigris_tensor_shape(plan, x);
+    const int32_t *hs = tigris_tensor_shape(plan, h);
+    const int32_t *ws = tigris_tensor_shape(plan, work);
+    const int32_t batch = time_major ? xs[1] : xs[0];
+    const uint64_t units = (uint64_t)hs[1];
+    if (hs[0] != batch || ws[0] != batch || (uint64_t)ws[1] != 2u * units)
+        return TIGRIS_ERR_BAD_OPERATOR;
+    if (first) {
+        const tigris_tensor_t *y = &plan->tensors[outs[0]];
+        const int32_t *ys = tigris_tensor_shape(plan, y);
+        if (y->ndim != 3u || y->dtype != 1u || ys[0] != xs[0] || ys[1] != xs[1] ||
+            (uint64_t)ys[2] != units)
+            return TIGRIS_ERR_BAD_OPERATOR;
+    }
+    const uint64_t sizes[4] = {3u * units * (uint64_t)xs[2] * 4u, 3u * units * units * 4u,
+                               6u * units * 4u, (uint64_t)batch * units * 4u};
+    for (uint8_t k = 0u; k < constants_len / 2u; k++)
+        if (!weight_size_is(plan, constant_index(plan, op_index, k), sizes[k]))
+            return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
 
@@ -1562,6 +1617,29 @@ static tigris_error_t validate_contract_gelu(const tigris_plan_t *plan,
         if (iq == NULL || oq == NULL || iq->num_channels != 1u || oq->num_channels != 1u)
             return TIGRIS_ERR_BAD_OPERATOR;
     }
+    return TIGRIS_OK;
+}
+
+/* The input's shape out. An int8 table reads the scale and zero point of
+ * both encodings only; an input a per-channel product writes also lists that
+ * product's multipliers. */
+static tigris_error_t validate_contract_hard_sigmoid(const tigris_plan_t *plan,
+                                         const tigris_op_t *op, uint16_t op_index)
+{
+    const tigris_tensor_t *input = op_first_input(plan, op);
+    const tigris_tensor_t *output = op_first_output(plan, op);
+    (void)op_index;
+    if (!op_has_no_weights(op) || input->ndim != output->ndim ||
+        input->size_bytes != output->size_bytes)
+        return TIGRIS_ERR_BAD_OPERATOR;
+    const int32_t *in_shape = tigris_tensor_shape(plan, input);
+    const int32_t *out_shape = tigris_tensor_shape(plan, output);
+    for (uint8_t d = 0; d < input->ndim; d++) {
+        if (in_shape[d] != out_shape[d]) return TIGRIS_ERR_BAD_OPERATOR;
+    }
+    if (input->dtype == 3u &&
+        (tigris_tensor_quant(plan, input) == NULL || tigris_tensor_quant(plan, output) == NULL))
+        return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
 
@@ -2752,6 +2830,14 @@ static tigris_error_t validate_attribute_value(
         }
         break;
     }
+    case TIGRIS_OP_ATTR_HARD_SIGMOID:
+    {
+        float params[2];
+        memcpy(params, data, sizeof(params));
+        if (!isfinite(params[0]) || !isfinite(params[1]))
+            return TIGRIS_ERR_BAD_SECTION;
+        break;
+    }
     case TIGRIS_OP_ATTR_CLIP_BOUNDS:
     {
         float bounds[2];
@@ -2867,6 +2953,14 @@ static tigris_error_t validate_attribute_value(
         memcpy(&time_major, data, sizeof(time_major));
         memcpy(&clip, data + 4u, sizeof(clip));
         if ((time_major != 0 && time_major != 1) || !isfinite(clip) || clip < 0.0f)
+            return TIGRIS_ERR_BAD_SECTION;
+        break;
+    }
+    case TIGRIS_OP_ATTR_GRU:
+    {
+        int32_t values[2];
+        memcpy(values, data, sizeof(values));
+        if ((values[0] != 0 && values[0] != 1) || (values[1] != 0 && values[1] != 1))
             return TIGRIS_ERR_BAD_SECTION;
         break;
     }

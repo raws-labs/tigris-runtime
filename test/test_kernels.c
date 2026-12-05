@@ -933,6 +933,342 @@ static void test_resize_reference_goldens(void)
     }
 }
 
+/* ONNX's GRU equations in double, one batch row of a batch-first sequence. */
+#define GRU_B 2
+#define GRU_S 3
+#define GRU_F 2
+#define GRU_H 3
+
+static void gru_reference(const float *x, const float *w, const float *r, const float *b,
+                          const float *h0, int before_reset, int time_major, size_t n,
+                          float *y, float *h_out)
+{
+    double h[GRU_H], next[GRU_H], gates[3][GRU_H];
+    for (size_t u = 0; u < GRU_H; u++)
+        h[u] = h0[n * GRU_H + u];
+    for (size_t t = 0; t < GRU_S; t++) {
+        const size_t row = time_major ? t * GRU_B + n : n * GRU_S + t;
+        for (size_t g = 0; g < 3u; g++) {
+            for (size_t u = 0; u < GRU_H; u++) {
+                double in = b[g * GRU_H + u], rec = b[(3u + g) * GRU_H + u];
+                for (size_t k = 0; k < GRU_F; k++)
+                    in += (double)w[(g * GRU_H + u) * GRU_F + k] * x[row * GRU_F + k];
+                for (size_t k = 0; k < GRU_H; k++)
+                    rec += (double)r[(g * GRU_H + u) * GRU_H + k] * h[k];
+                gates[g][u] = g < 2u ? 1.0 / (1.0 + exp(-(in + rec))) : in;
+            }
+        }
+        for (size_t u = 0; u < GRU_H; u++) {
+            double candidate = gates[2][u];
+            if (before_reset) {
+                double rec = b[5u * GRU_H + u];
+                for (size_t k = 0; k < GRU_H; k++)
+                    rec += (double)r[(2u * GRU_H + u) * GRU_H + k] * h[k];
+                candidate += gates[1][u] * rec;
+            } else {
+                double rec = b[5u * GRU_H + u];
+                for (size_t k = 0; k < GRU_H; k++)
+                    rec += (double)r[(2u * GRU_H + u) * GRU_H + k] * gates[1][k] * h[k];
+                candidate += rec;
+            }
+            next[u] = (1.0 - gates[0][u]) * tanh(candidate) + gates[0][u] * h[u];
+        }
+        for (size_t u = 0; u < GRU_H; u++) {
+            h[u] = next[u];
+            y[row * GRU_H + u] = (float)next[u];
+        }
+    }
+    for (size_t u = 0; u < GRU_H; u++)
+        h_out[n * GRU_H + u] = (float)h[u];
+}
+
+/* GRU over both reset orders and both sequence orders, with and without the
+ * hidden sequence, and one batch row as a band runs it. */
+static void test_gru(void)
+{
+    printf("  test_gru...\n");
+    float x[GRU_B * GRU_S * GRU_F], w[3 * GRU_H * GRU_F], r[3 * GRU_H * GRU_H];
+    float b[6 * GRU_H], h0[GRU_B * GRU_H];
+    float *all[5] = {x, w, r, b, h0};
+    const size_t counts[5] = {sizeof(x), sizeof(w), sizeof(r), sizeof(b), sizeof(h0)};
+    uint32_t seed = 93u;
+    for (int a = 0; a < 5; a++)
+        for (size_t i = 0; i < counts[a] / sizeof(float); i++) {
+            seed = seed * 1664525u + 1013904223u;
+            all[a][i] = (float)((int32_t)(seed >> 9) % 2000) / 1000.0f - 1.0f;
+        }
+
+    tigris_tensor_t tensors[4];
+    int32_t shapes[10] = {GRU_B, GRU_S, GRU_F, GRU_B, GRU_S, GRU_H, GRU_B, GRU_H, GRU_B, 2 * GRU_H};
+    const uint8_t ndims[4] = {3, 3, 2, 2};
+    uint16_t offsets[4] = {0, 3, 6, 8};
+    memset(tensors, 0, sizeof(tensors));
+    for (int i = 0; i < 4; i++) {
+        uint32_t numel = 1;
+        for (int d = 0; d < ndims[i]; d++) numel *= (uint32_t)shapes[offsets[i] + d];
+        tensors[i].shape_off = offsets[i]; tensors[i].ndim = ndims[i];
+        tensors[i].dtype = 1; tensors[i].size_bytes = numel * 4u;
+    }
+    uint16_t indices[5] = {0, 1, 2, 3, 0};
+
+    _Alignas(4) uint8_t blob[sizeof(w) + sizeof(r) + sizeof(b) + sizeof(h0)];
+    tigris_weight_entry_t weights[4];
+    memset(weights, 0, sizeof(weights));
+    uint32_t at = 0;
+    for (int k = 0; k < 4; k++) {
+        memcpy(blob + at, all[k + 1], counts[k + 1]);
+        weights[k].offset = at; weights[k].size_bytes = (uint32_t)counts[k + 1];
+        at += (uint32_t)counts[k + 1];
+    }
+    _Alignas(4) uint8_t attr_data[16] = {0, 0, 1, 0, 2, 0, 3, 0};
+    tigris_op_attribute_t attrs[2] = {{0, TIGRIS_OP_ATTR_CONSTANTS, 8, 0},
+                                      {0, TIGRIS_OP_ATTR_GRU, 8, 8}};
+
+    tigris_op_t op;
+    memset(&op, 0, sizeof(op));
+    op.op_type = TIGRIS_OP_GRU;
+    op.num_inputs = 1; op.inputs_off = 0;
+    op.weight_idx = TIGRIS_NO_WEIGHT; op.bias_idx = TIGRIS_NO_WEIGHT;
+    tigris_file_header_t header;
+    memset(&header, 0, sizeof(header));
+    header.num_tensors = 4; header.num_ops = 1; header.num_weights = 4;
+    tigris_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.header = &header; plan.tensors = tensors; plan.ops = &op;
+    plan.index_pool = indices; plan.shape_pool = shapes; plan.strings = g_strings;
+    plan.weight_entries = weights; plan.weight_blob = blob;
+    plan.op_attributes = attrs; plan.op_attribute_data = attr_data; plan.num_op_attributes = 2;
+
+    for (int32_t mode = 0; mode < 8; mode++) {
+        const int32_t before_reset = mode & 1, time_major = (mode >> 1) & 1, sequence = !(mode & 4);
+        memcpy(attr_data + 8, &time_major, 4);
+        memcpy(attr_data + 12, &before_reset, 4);
+        for (int i = 0; i < 2; i++) {
+            shapes[offsets[i]] = time_major ? GRU_S : GRU_B;
+            shapes[offsets[i] + 1] = time_major ? GRU_B : GRU_S;
+        }
+        op.num_outputs = sequence ? 3u : 2u;
+        op.outputs_off = sequence ? 1u : 2u;
+        float y[GRU_B * GRU_S * GRU_H], h[GRU_B * GRU_H], work[GRU_B * 2 * GRU_H];
+        float y_ref[GRU_B * GRU_S * GRU_H], h_ref[GRU_B * GRU_H];
+        for (size_t n = 0; n < GRU_B; n++)
+            gru_reference(x, w, r, b, h0, before_reset, time_major, n, y_ref, h_ref);
+        void *ptrs[4] = {x, y, h, work};
+        tigris_mem_t mem;
+        memset(&mem, 0, sizeof(mem));
+        mem.tensor_ptrs = ptrs; mem.num_tensors = 4;
+        TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "GRU dispatch");
+        for (size_t i = 0; i < GRU_B * GRU_H; i++)
+            TEST_ASSERT_NEAR(h[i], h_ref[i], 1e-5f, "GRU final state");
+        for (size_t i = 0; sequence && i < GRU_B * GRU_S * GRU_H; i++)
+            TEST_ASSERT_NEAR(y[i], y_ref[i], 1e-5f, "GRU hidden sequence");
+        if (time_major || !sequence)
+            continue;
+        /* The second batch row alone, as a band of one row hands it over. */
+        memset(y, 0, sizeof(y));
+        ptrs[0] = x + GRU_S * GRU_F; ptrs[1] = y; ptrs[2] = h; ptrs[3] = work;
+        mem.tile.active = 1u; mem.tile.out_h = 1; mem.tile.out_row_origin = 1;
+        TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "GRU band dispatch");
+        for (size_t i = 0; i < GRU_H; i++)
+            TEST_ASSERT_NEAR(h[i], h_ref[GRU_H + i], 1e-5f, "GRU band state");
+        for (size_t i = 0; i < GRU_S * GRU_H; i++)
+            TEST_ASSERT_NEAR(y[i], y_ref[GRU_S * GRU_H + i], 1e-5f, "GRU band sequence");
+    }
+    /* Without the initial state the hidden state starts at zero. */
+    attr_data[6] = 0xFF; attr_data[7] = 0xFF;
+    op.num_outputs = 2u; op.outputs_off = 2u;
+    memset(h0, 0, sizeof(h0));
+    float h[GRU_B * GRU_H], work[GRU_B * 2 * GRU_H], y_ref[GRU_B * GRU_S * GRU_H], h_ref[GRU_B * GRU_H];
+    const int32_t time_major = 0, before_reset = 1;
+    memcpy(attr_data + 8, &time_major, 4);
+    for (int i = 0; i < 2; i++) {
+        shapes[offsets[i]] = GRU_B;
+        shapes[offsets[i] + 1] = GRU_S;
+    }
+    for (size_t n = 0; n < GRU_B; n++)
+        gru_reference(x, w, r, b, h0, before_reset, time_major, n, y_ref, h_ref);
+    void *ptrs[4] = {x, NULL, h, work};
+    tigris_mem_t mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.tensor_ptrs = ptrs; mem.num_tensors = 4;
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "GRU from zero");
+    for (size_t i = 0; i < GRU_B * GRU_H; i++)
+        TEST_ASSERT_NEAR(h[i], h_ref[i], 1e-5f, "GRU state from zero");
+    plan.num_op_attributes = 1;
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) != 0, "GRU requires its options");
+}
+
+/* The LSTM equations in double, gates i, f, c, o, one batch row. */
+#define LSTM_B 2
+#define LSTM_S 3
+#define LSTM_F 2
+#define LSTM_H 3
+
+static void lstm_reference(const float *x, const float *const *w, const float *h0,
+                           const float *c0, int time_major, size_t n, float *y,
+                           float *h_out, float *c_out)
+{
+    double h[LSTM_H], c[LSTM_H], gates[4][LSTM_H];
+    for (size_t u = 0; u < LSTM_H; u++) {
+        h[u] = h0[n * LSTM_H + u];
+        c[u] = c0[n * LSTM_H + u];
+    }
+    for (size_t t = 0; t < LSTM_S; t++) {
+        const size_t row = time_major ? t * LSTM_B + n : n * LSTM_S + t;
+        for (size_t g = 0; g < 4u; g++)
+            for (size_t u = 0; u < LSTM_H; u++) {
+                double sum = w[8u + g][u];
+                for (size_t k = 0; k < LSTM_F; k++)
+                    sum += (double)w[g][u * LSTM_F + k] * x[row * LSTM_F + k];
+                for (size_t k = 0; k < LSTM_H; k++)
+                    sum += (double)w[4u + g][u * LSTM_H + k] * h[k];
+                gates[g][u] = g == 2u ? tanh(sum) : 1.0 / (1.0 + exp(-sum));
+            }
+        for (size_t u = 0; u < LSTM_H; u++) {
+            c[u] = gates[1][u] * c[u] + gates[0][u] * gates[2][u];
+            h[u] = gates[3][u] * tanh(c[u]);
+            y[row * LSTM_H + u] = (float)h[u];
+        }
+    }
+    for (size_t u = 0; u < LSTM_H; u++) {
+        h_out[n * LSTM_H + u] = (float)h[u];
+        c_out[n * LSTM_H + u] = (float)c[u];
+    }
+}
+
+/* An LSTM with the sequence as its only input starts from its initial
+ * constants, in both sequence orders and as a band of one batch row, or from
+ * zero when they are not listed. */
+static void test_lstm_without_state(void)
+{
+    printf("  test_lstm_without_state...\n");
+    float x[LSTM_B * LSTM_S * LSTM_F], h0[LSTM_B * LSTM_H], c0[LSTM_B * LSTM_H];
+    float w_in[4][LSTM_H * LSTM_F], w_rec[4][LSTM_H * LSTM_H], bias[4][LSTM_H];
+    const float *w[12];
+    for (int g = 0; g < 4; g++) {
+        w[g] = w_in[g]; w[4 + g] = w_rec[g]; w[8 + g] = bias[g];
+    }
+    float *all[15] = {x, h0, c0};
+    size_t counts[15] = {sizeof(x), sizeof(h0), sizeof(c0)};
+    for (int k = 0; k < 12; k++) {
+        all[3 + k] = (float *)w[k];
+        counts[3 + k] = k < 4 ? sizeof(w_in[0]) : (k < 8 ? sizeof(w_rec[0]) : sizeof(bias[0]));
+    }
+    uint32_t seed = 86u;
+    for (int a = 0; a < 15; a++)
+        for (size_t i = 0; i < counts[a] / sizeof(float); i++) {
+            seed = seed * 1664525u + 1013904223u;
+            all[a][i] = (float)((int32_t)(seed >> 9) % 2000) / 1000.0f - 1.0f;
+        }
+
+    tigris_tensor_t tensors[4];
+    int32_t shapes[10] = {LSTM_B, LSTM_S, LSTM_F, LSTM_B, LSTM_S, LSTM_H, LSTM_B, LSTM_H,
+                          LSTM_B, LSTM_H};
+    const uint8_t ndims[4] = {3, 3, 2, 2};
+    uint16_t offsets[4] = {0, 3, 6, 8};
+    memset(tensors, 0, sizeof(tensors));
+    for (int i = 0; i < 4; i++) {
+        uint32_t numel = 1;
+        for (int d = 0; d < ndims[i]; d++) numel *= (uint32_t)shapes[offsets[i] + d];
+        tensors[i].shape_off = offsets[i]; tensors[i].ndim = ndims[i];
+        tensors[i].dtype = 1; tensors[i].size_bytes = numel * 4u;
+    }
+    uint16_t indices[4] = {0, 1, 2, 3};
+
+    _Alignas(4) uint8_t blob[sizeof(w_in) + sizeof(w_rec) + sizeof(bias) + sizeof(h0) + sizeof(c0)];
+    tigris_weight_entry_t weights[14];
+    memset(weights, 0, sizeof(weights));
+    uint32_t at = 0;
+    for (int k = 0; k < 14; k++) {
+        const int source = k < 12 ? 3 + k : k - 11;
+        memcpy(blob + at, all[source], counts[source]);
+        weights[k].offset = at; weights[k].size_bytes = (uint32_t)counts[source];
+        at += (uint32_t)counts[source];
+    }
+    _Alignas(4) uint8_t attr_data[36];
+    for (uint16_t k = 0; k < 14u; k++)
+        memcpy(attr_data + 2u * k, &k, 2u);
+    const float no_clip = 0.0f;
+    memcpy(attr_data + 32, &no_clip, 4);
+    tigris_op_attribute_t attrs[2] = {{0, TIGRIS_OP_ATTR_CONSTANTS, 28, 0},
+                                      {0, TIGRIS_OP_ATTR_LSTM, 8, 28}};
+
+    tigris_op_t op;
+    memset(&op, 0, sizeof(op));
+    op.op_type = TIGRIS_OP_LSTM;
+    op.num_inputs = 1; op.inputs_off = 0;
+    op.num_outputs = 3; op.outputs_off = 1;
+    op.weight_idx = TIGRIS_NO_WEIGHT; op.bias_idx = TIGRIS_NO_WEIGHT;
+    tigris_file_header_t header;
+    memset(&header, 0, sizeof(header));
+    header.num_tensors = 4; header.num_ops = 1; header.num_weights = 14;
+    tigris_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.header = &header; plan.tensors = tensors; plan.ops = &op;
+    plan.index_pool = indices; plan.shape_pool = shapes; plan.strings = g_strings;
+    plan.weight_entries = weights; plan.weight_blob = blob;
+    plan.op_attributes = attrs; plan.op_attribute_data = attr_data; plan.num_op_attributes = 2;
+
+    float y[LSTM_B * LSTM_S * LSTM_H], h[LSTM_B * LSTM_H], c[LSTM_B * LSTM_H];
+    float y_ref[LSTM_B * LSTM_S * LSTM_H], h_ref[LSTM_B * LSTM_H], c_ref[LSTM_B * LSTM_H];
+    void *ptrs[4] = {x, y, h, c};
+    tigris_mem_t mem;
+    for (int32_t time_major = 0; time_major < 2; time_major++) {
+        memcpy(attr_data + 28, &time_major, 4);
+        for (int i = 0; i < 2; i++) {
+            shapes[offsets[i]] = time_major ? LSTM_S : LSTM_B;
+            shapes[offsets[i] + 1] = time_major ? LSTM_B : LSTM_S;
+        }
+        for (size_t n = 0; n < LSTM_B; n++)
+            lstm_reference(x, w, h0, c0, time_major, n, y_ref, h_ref, c_ref);
+        memset(&mem, 0, sizeof(mem));
+        mem.tensor_ptrs = ptrs; mem.num_tensors = 4;
+        TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "LSTM dispatch");
+        for (size_t i = 0; i < LSTM_B * LSTM_H; i++) {
+            TEST_ASSERT_NEAR(h[i], h_ref[i], 1e-5f, "LSTM final hidden state");
+            TEST_ASSERT_NEAR(c[i], c_ref[i], 1e-5f, "LSTM final cell state");
+        }
+        for (size_t i = 0; i < LSTM_B * LSTM_S * LSTM_H; i++)
+            TEST_ASSERT_NEAR(y[i], y_ref[i], 1e-5f, "LSTM hidden sequence");
+    }
+    /* The second batch row of a batch-first sequence alone, as a band hands it over. */
+    const int32_t batch_first = 0;
+    memcpy(attr_data + 28, &batch_first, 4);
+    for (int i = 0; i < 2; i++) {
+        shapes[offsets[i]] = LSTM_B;
+        shapes[offsets[i] + 1] = LSTM_S;
+    }
+    for (size_t n = 0; n < LSTM_B; n++)
+        lstm_reference(x, w, h0, c0, 0, n, y_ref, h_ref, c_ref);
+    ptrs[0] = x + LSTM_S * LSTM_F;
+    mem.tile.active = 1u; mem.tile.out_h = 1; mem.tile.out_row_origin = 1;
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "LSTM band dispatch");
+    for (size_t i = 0; i < LSTM_H; i++) {
+        TEST_ASSERT_NEAR(h[i], h_ref[LSTM_H + i], 1e-5f, "LSTM band hidden state");
+        TEST_ASSERT_NEAR(c[i], c_ref[LSTM_H + i], 1e-5f, "LSTM band cell state");
+    }
+    for (size_t i = 0; i < LSTM_S * LSTM_H; i++)
+        TEST_ASSERT_NEAR(y[i], y_ref[LSTM_S * LSTM_H + i], 1e-5f, "LSTM band sequence");
+    /* Without the initial constants both states start at zero. */
+    ptrs[0] = x;
+    memset(&mem, 0, sizeof(mem));
+    mem.tensor_ptrs = ptrs; mem.num_tensors = 4;
+    attrs[0].data_len = 24;
+    memset(h0, 0, sizeof(h0));
+    memset(c0, 0, sizeof(c0));
+    for (size_t n = 0; n < LSTM_B; n++)
+        lstm_reference(x, w, h0, c0, 0, n, y_ref, h_ref, c_ref);
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "LSTM from zero");
+    for (size_t i = 0; i < LSTM_B * LSTM_H; i++) {
+        TEST_ASSERT_NEAR(h[i], h_ref[i], 1e-5f, "LSTM hidden state from zero");
+        TEST_ASSERT_NEAR(c[i], c_ref[i], 1e-5f, "LSTM cell state from zero");
+    }
+    /* An initial hidden state without its cell state is refused. */
+    attrs[0].data_len = 26;
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) != 0,
+                "LSTM takes both initial states or neither");
+}
+
 static void test_gelu(void)
 {
     printf("  test_gelu...\n");
@@ -996,6 +1332,73 @@ static void test_gelu(void)
         TEST_ASSERT_NEAR(out_buf[i], approx[i], 1e-5f, "approximate GELU output");
     plan.num_op_attributes = 0;
     TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) != 0, "missing GELU options");
+}
+
+/* HardSigmoid with the torch export's alpha 1/6 and with ONNX's default 0.2,
+ * both beta 0.5; -4 and 4 reach the clamps. */
+static void test_hard_sigmoid(void)
+{
+    printf("  test_hard_sigmoid...\n");
+
+    float X[4] = {-4.0f, -1.0f, 2.0f, 4.0f};
+    int32_t shape[] = {1, 2, 2, 1};
+
+    tigris_tensor_t tensors[2];
+    memset(tensors, 0, sizeof(tensors));
+    for (int i = 0; i < 2; i++) {
+        tensors[i].shape_off = 0; tensors[i].ndim = 4;
+        tensors[i].size_bytes = sizeof(X); tensors[i].dtype = 1;
+    }
+    uint16_t index_pool[2] = {0, 1};
+
+    tigris_op_t op;
+    memset(&op, 0, sizeof(op));
+    op.op_type = TIGRIS_OP_HARD_SIGMOID;
+    op.num_inputs = 1; op.num_outputs = 1;
+    op.inputs_off = 0; op.outputs_off = 1;
+    op.weight_idx = TIGRIS_NO_WEIGHT;
+    op.bias_idx = TIGRIS_NO_WEIGHT;
+
+    tigris_file_header_t header;
+    memset(&header, 0, sizeof(header));
+    header.num_tensors = 2; header.num_ops = 1;
+
+    tigris_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.header = &header;
+    plan.tensors = tensors;
+    plan.ops = &op;
+    plan.index_pool = index_pool;
+    plan.shape_pool = shape;
+    plan.strings = g_strings;
+
+    float params[2] = {1.0f / 6.0f, 0.5f};
+    tigris_op_attribute_t attr = {0, TIGRIS_OP_ATTR_HARD_SIGMOID, sizeof(params), 0};
+    plan.op_attributes = &attr;
+    plan.op_attribute_data = (const uint8_t *)params;
+    plan.num_op_attributes = 1;
+
+    void *ptrs[2];
+    float out_buf[4];
+    ptrs[0] = X; ptrs[1] = out_buf;
+
+    tigris_mem_t mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.tensor_ptrs = ptrs;
+    mem.num_tensors = 2;
+
+    const float torch[4] = {0.0f, 1.0f / 3.0f, 5.0f / 6.0f, 1.0f};
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "dispatch returns 0");
+    for (int i = 0; i < 4; i++)
+        TEST_ASSERT_NEAR(out_buf[i], torch[i], 1e-6f, "HardSigmoid with alpha 1/6");
+    params[0] = 0.2f;
+    const float onnx[4] = {0.0f, 0.3f, 0.9f, 1.0f};
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "default alpha dispatch");
+    for (int i = 0; i < 4; i++)
+        TEST_ASSERT_NEAR(out_buf[i], onnx[i], 1e-6f, "HardSigmoid with alpha 0.2");
+    plan.num_op_attributes = 0;
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) != 0,
+                "missing HardSigmoid parameters");
 }
 
 /**
@@ -2509,6 +2912,9 @@ int main(void)
     test_reduction_reference_goldens();
     test_arg_any_rank();
     test_gelu();
+    test_hard_sigmoid();
+    test_gru();
+    test_lstm_without_state();
     test_layer_norm();
     test_reduce_mean();
     test_split();

@@ -4,6 +4,7 @@
  */
 
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4752,6 +4753,56 @@ static void test_gelu_attribute_contract(void)
     TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_OPERATOR, "GELU requires options");
 }
 
+static void test_hard_sigmoid_attribute_contract(void)
+{
+    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    tigris_plan_t plan;
+    build_transpose_plan(buf);
+    tigris_op_t *op = (tigris_op_t *)(buf + TRANSPOSE_OPS_OFF);
+    op->op_type = TIGRIS_OP_HARD_SIGMOID;
+    tigris_tensor_t *tensors = (tigris_tensor_t *)(buf + TRANSPOSE_TENSORS_OFF);
+    tensors[1].shape_off = tensors[0].shape_off;
+    tigris_op_attribute_t *attr = (tigris_op_attribute_t *)(buf + TRANSPOSE_ATTRS_OFF + 4u);
+    attr->type = TIGRIS_OP_ATTR_HARD_SIGMOID;
+    attr->data_len = 2u * sizeof(float);
+    float params[2] = {1.0f / 6.0f, 0.5f};
+    memcpy(buf + TRANSPOSE_ATTR_DATA_OFF, params, sizeof(params));
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_OK, "HardSigmoid loads");
+    for (uint16_t i = 0; i < 2; i++) {
+        tensors[i].dtype = 3;
+        tensors[i].size_bytes /= 4u;
+        tensors[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
+    }
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_OPERATOR,
+                   "int8 HardSigmoid requires quantization");
+    for (uint16_t i = 0; i < 2; i++) {
+        tensors[i].dtype = 1;
+        tensors[i].size_bytes *= 4u;
+    }
+    const float invalid[] = {NAN, INFINITY};
+    for (size_t v = 0; v < 2u; v++) {
+        for (size_t slot = 0; slot < 2u; slot++) {
+            float bad[2] = {params[0], params[1]};
+            bad[slot] = invalid[v];
+            memcpy(buf + TRANSPOSE_ATTR_DATA_OFF, bad, sizeof(bad));
+            TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_SECTION,
+                           "nonfinite HardSigmoid alpha or beta rejected");
+        }
+    }
+    memcpy(buf + TRANSPOSE_ATTR_DATA_OFF, params, sizeof(params));
+    attr->data_len = sizeof(float);
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_SECTION,
+                   "HardSigmoid takes alpha and beta");
+    attr->data_len = 2u * sizeof(float);
+    op->op_type = TIGRIS_OP_HARDSWISH;
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_SECTION,
+                   "HardSigmoid parameters belong to HardSigmoid");
+    op->op_type = TIGRIS_OP_HARD_SIGMOID;
+    plan_drop_section(buf, 6u);
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_SECTION,
+                   "HardSigmoid requires its parameters");
+}
+
 static void test_activation_attribute_contract(void)
 {
     _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
@@ -4989,6 +5040,374 @@ static void test_prelu_loader_contract(void)
     build_semantic_plan(buf, TIGRIS_OP_PRELU, 2);
     TEST_ASSERT_EQ(tigris_plan_load(buf, SEMANTIC_PLAN_SIZE, &plan), TIGRIS_ERR_BAD_OPERATOR,
                    "PRelu refuses two dynamic operands");
+}
+
+/* A float32 Gru with batch 2, 3 steps, 4 features and 5 units, so every extent
+ * differs: x, then y, h and working memory, with W, R, B and the initial state
+ * as its constants. Its tensors name no encoding of the four it carries. */
+#define GRU_PLAN_SIZE 1208u
+#define GRU_TENSORS_OFF 144u
+#define GRU_OPS_OFF 208u
+#define GRU_INDEX_OFF 276u
+#define GRU_SHAPES_OFF 296u
+#define GRU_WEIGHTS_OFF 344u
+#define GRU_QUANT_OFF 1092u
+#define GRU_ATTRS_OFF 1168u
+
+static void build_gru_plan(uint8_t *buf, int time_major)
+{
+    enum { B = 2, S = 3, F = 4, H = 5 };
+    plan_builder_t builder = plan_builder_begin(buf, GRU_PLAN_SIZE, TIGRIS_SCHEMA_VERSION);
+    tigris_file_header_t *h = builder.header;
+    h->num_tensors = 4;
+    h->num_ops = h->num_stages = 1;
+    h->num_weights = 4;
+    h->num_quant_params = 4;
+    h->num_model_inputs = 1;
+    h->num_model_outputs = 2;
+    h->model_io_off = 5;
+    plan_builder_section(&builder, 0u, TIGRIS_SEC_TENSORS, GRU_TENSORS_OFF);
+    plan_builder_section(&builder, 1u, TIGRIS_SEC_OPS, GRU_OPS_OFF);
+    plan_builder_section(&builder, 2u, TIGRIS_SEC_STAGES, 248u);
+    plan_builder_section(&builder, 3u, TIGRIS_SEC_INDEX_POOL, GRU_INDEX_OFF);
+    plan_builder_section(&builder, 4u, TIGRIS_SEC_SHAPE_POOL, GRU_SHAPES_OFF);
+    plan_builder_section(&builder, 5u, TIGRIS_SEC_STRINGS, 336u);
+    plan_builder_section(&builder, 6u, TIGRIS_SEC_WEIGHTS, GRU_WEIGHTS_OFF);
+    plan_builder_section(&builder, 7u, TIGRIS_SEC_QUANT_PARAMS, GRU_QUANT_OFF);
+    plan_builder_section(&builder, 8u, TIGRIS_SEC_OP_ATTRIBUTES, GRU_ATTRS_OFF);
+    plan_finish(buf);
+    const uint16_t quant_header[2] = {4u, 1u};
+    memcpy(buf + GRU_QUANT_OFF, quant_header, sizeof(quant_header));
+    tigris_quant_param_t *q = (tigris_quant_param_t *)(buf + GRU_QUANT_OFF + 4u);
+    for (int i = 0; i < 4; i++) {
+        q[i].scale = 0.125f;
+        q[i].num_channels = 1;
+        q[i].shift_off = 1;
+    }
+    const int32_t shapes[10] = {time_major ? S : B, time_major ? B : S, F,
+                                time_major ? S : B, time_major ? B : S, H, B, H, B, 2 * H};
+    memcpy(buf + GRU_SHAPES_OFF, shapes, sizeof(shapes));
+    const uint8_t ranks[4] = {3u, 3u, 2u, 2u};
+    const uint16_t offsets[4] = {0u, 3u, 6u, 8u};
+    const uint32_t counts[4] = {B * S * F, B * S * H, B * H, B * 2 * H};
+    tigris_tensor_t *t = (tigris_tensor_t *)(buf + GRU_TENSORS_OFF);
+    for (int i = 0; i < 4; i++) {
+        t[i].shape_off = offsets[i];
+        t[i].ndim = ranks[i];
+        t[i].dtype = 1;
+        t[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
+        t[i].size_bytes = counts[i] * 4u;
+    }
+    t[0].flags = TIGRIS_TENSOR_MODEL_INPUT;
+    t[1].flags = t[2].flags = TIGRIS_TENSOR_MODEL_OUTPUT;
+    tigris_op_t *op = (tigris_op_t *)(buf + GRU_OPS_OFF);
+    op->op_type = TIGRIS_OP_GRU;
+    op->num_inputs = 1;
+    op->num_outputs = 3;
+    op->outputs_off = 1;
+    op->weight_idx = op->bias_idx = TIGRIS_NO_WEIGHT;
+    tigris_stage_t *stage = (tigris_stage_t *)(buf + 248);
+    stage->ops_off = 4; stage->ops_count = 1;
+    stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
+    stage->chain_id = TIGRIS_NO_CHAIN;
+    const uint16_t indices[8] = {0, 1, 2, 3, 0, 0, 1, 2};
+    memcpy(buf + GRU_INDEX_OFF, indices, sizeof(indices));
+    const uint32_t sizes[4] = {3 * H * F * 4, 3 * H * H * 4, 6 * H * 4, B * H * 4};
+    tigris_weight_entry_t *weights = (tigris_weight_entry_t *)(buf + GRU_WEIGHTS_OFF);
+    uint32_t at = 0u;
+    for (int k = 0; k < 4; k++) {
+        weights[k].offset = at;
+        weights[k].size_bytes = sizes[k];
+        at += sizes[k];
+    }
+    const uint16_t count = 2;
+    memcpy(buf + GRU_ATTRS_OFF, &count, sizeof(count));
+    const tigris_op_attribute_t attrs[2] = {{0, TIGRIS_OP_ATTR_CONSTANTS, 8, 0},
+                                            {0, TIGRIS_OP_ATTR_GRU, 8, 8}};
+    memcpy(buf + GRU_ATTRS_OFF + 4u, attrs, sizeof(attrs));
+    const uint16_t constants[4] = {0, 1, 2, 3};
+    const int32_t params[2] = {time_major, 1};
+    memcpy(buf + GRU_ATTRS_OFF + 20u, constants, sizeof(constants));
+    memcpy(buf + GRU_ATTRS_OFF + 28u, params, sizeof(params));
+}
+
+/* Loads `buf` after writing `value` at `offset`, then restores the old bytes. */
+static tigris_error_t gru_load_with(uint8_t *buf, size_t offset, const void *value, size_t length)
+{
+    uint8_t saved[4];
+    tigris_plan_t plan;
+    memcpy(saved, buf + offset, length);
+    memcpy(buf + offset, value, length);
+    tigris_error_t result = tigris_plan_load(buf, GRU_PLAN_SIZE, &plan);
+    memcpy(buf + offset, saved, length);
+    return result;
+}
+
+/* Loads `buf` with shape pool entry `dim` of tensor `index` set to `value` and
+ * the tensor's size to match, then restores both. */
+static tigris_error_t gru_load_resized(uint8_t *buf, uint16_t index, uint16_t dim, int32_t value)
+{
+    tigris_tensor_t *t = (tigris_tensor_t *)(buf + GRU_TENSORS_OFF) + index;
+    int32_t *shape = (int32_t *)(buf + GRU_SHAPES_OFF) + t->shape_off;
+    const int32_t old = shape[dim];
+    const uint32_t size = t->size_bytes;
+    shape[dim] = value;
+    t->size_bytes = size / (uint32_t)old * (uint32_t)value;
+    tigris_plan_t plan;
+    tigris_error_t result = tigris_plan_load(buf, GRU_PLAN_SIZE, &plan);
+    shape[dim] = old;
+    t->size_bytes = size;
+    return result;
+}
+
+static void test_gru_loader_contract(void)
+{
+    _Alignas(16) uint8_t buf[GRU_PLAN_SIZE];
+    tigris_plan_t plan;
+    const size_t params = GRU_ATTRS_OFF + 28u, constants = GRU_ATTRS_OFF + 20u;
+    const size_t weight_sizes = GRU_WEIGHTS_OFF + 8u;
+    const size_t op = GRU_OPS_OFF, tensors = GRU_TENSORS_OFF;
+    const int32_t zero = 0, one = 1, two = 2, short_w = 3 * 5 * 3 * 4;
+    const uint8_t int32 = 6u, pair = 2u, odd = 4u, initial_absent = 6u;
+    const uint16_t weight = 0u;
+    for (int time_major = 0; time_major < 2; time_major++) {
+        build_gru_plan(buf, time_major);
+        TEST_ASSERT_EQ(tigris_plan_load(buf, GRU_PLAN_SIZE, &plan), TIGRIS_OK, "Gru loads");
+        TEST_ASSERT_EQ(gru_load_with(buf, params, &two, 4u), TIGRIS_ERR_BAD_SECTION,
+                       "Gru time_major is 0 or 1");
+        TEST_ASSERT_EQ(gru_load_with(buf, params + 4u, &two, 4u), TIGRIS_ERR_BAD_SECTION,
+                       "Gru linear_before_reset is 0 or 1");
+        TEST_ASSERT_EQ(gru_load_with(buf, params, time_major ? &zero : &one, 4u),
+                       TIGRIS_ERR_BAD_OPERATOR, "Gru reads its sequence in the stated order");
+        /* W sized for 3 features in place of 4. */
+        TEST_ASSERT_EQ(gru_load_with(buf, weight_sizes, &short_w, 4u), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru weights span the features");
+        for (size_t k = 1u; k < 4u; k++) {
+            uint32_t size;
+            memcpy(&size, buf + weight_sizes + k * sizeof(tigris_weight_entry_t), sizeof(size));
+            size -= 4u;
+            TEST_ASSERT_EQ(gru_load_with(buf, weight_sizes + k * sizeof(tigris_weight_entry_t),
+                                         &size, 4u),
+                           TIGRIS_ERR_BAD_OPERATOR, "Gru constants match their shapes");
+        }
+        const uint16_t swapped[2] = {1u, 0u};
+        TEST_ASSERT_EQ(gru_load_with(buf, constants, swapped, sizeof(swapped)), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru constants keep their order");
+        TEST_ASSERT_EQ(gru_load_with(buf, GRU_ATTRS_OFF + 7u, &odd, 1u), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru lists three or four constants");
+        TEST_ASSERT_EQ(gru_load_with(buf, GRU_ATTRS_OFF + 7u, &initial_absent, 1u), TIGRIS_OK,
+                       "Gru loads without an initial state");
+        TEST_ASSERT_EQ(gru_load_with(buf, GRU_ATTRS_OFF + 14u, &pair, 1u), TIGRIS_ERR_BAD_SECTION,
+                       "Gru options are two int32 values");
+        TEST_ASSERT_EQ(gru_load_with(buf, op + offsetof(tigris_op_t, weight_idx), &weight, 2u),
+                       TIGRIS_ERR_BAD_OPERATOR, "Gru takes no weight operand");
+        TEST_ASSERT_EQ(gru_load_with(buf, tensors + offsetof(tigris_tensor_t, dtype), &int32, 1u),
+                       TIGRIS_ERR_BAD_OPERATOR, "Gru reads float32 data");
+        /* Every Gru tensor int8 and encoded, so the plan's data is int8. */
+        _Alignas(16) uint8_t encoded[GRU_PLAN_SIZE];
+        memcpy(encoded, buf, sizeof(encoded));
+        tigris_tensor_t *e = (tigris_tensor_t *)(encoded + tensors);
+        for (uint16_t i = 0u; i < 4u; i++) {
+            e[i].dtype = 3u;
+            e[i].quant_param_idx = i;
+            e[i].size_bytes /= 4u;
+        }
+        TEST_ASSERT_EQ(tigris_plan_load(encoded, GRU_PLAN_SIZE, &plan), TIGRIS_ERR_BAD_OPERATOR,
+                       "there is no int8 Gru");
+        TEST_ASSERT_EQ(gru_load_resized(buf, 1u, 2u, 6), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru hidden sequence has the state width");
+        TEST_ASSERT_EQ(gru_load_resized(buf, 1u, 1u, 4), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru hidden sequence follows the input order");
+        TEST_ASSERT_EQ(gru_load_resized(buf, 3u, 1u, 12), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru working memory is twice the state width");
+        TEST_ASSERT_EQ(gru_load_resized(buf, 2u, 0u, 1), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru state has the batch");
+        TEST_ASSERT_EQ(gru_load_resized(buf, 0u, 2u, 3), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru weights follow the input features");
+        /* Without the hidden sequence: h and the working memory only. */
+        tigris_file_header_t *header = (tigris_file_header_t *)buf;
+        tigris_op_t *gru = (tigris_op_t *)(buf + op);
+        uint16_t *io = (uint16_t *)(buf + GRU_INDEX_OFF);
+        tigris_tensor_t *t = (tigris_tensor_t *)(buf + tensors);
+        gru->num_outputs = 2u; gru->outputs_off = 2u;
+        header->num_model_outputs = 1u; io[6] = 2u; t[1].flags = 0u;
+        TEST_ASSERT_EQ(tigris_plan_load(buf, GRU_PLAN_SIZE, &plan), TIGRIS_OK,
+                       "Gru loads without the hidden sequence");
+        TEST_ASSERT_EQ(gru_load_resized(buf, 2u, 1u, 6), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru working memory follows the state width");
+        gru->num_outputs = 1u;
+        TEST_ASSERT_EQ(tigris_plan_load(buf, GRU_PLAN_SIZE, &plan), TIGRIS_ERR_BAD_OPERATOR,
+                       "Gru writes its state and working memory");
+    }
+}
+
+/* A float32 Lstm that keeps no state, batch 2, 3 steps, 4 features and 5
+ * units: x in; y, h and c out, all model boundaries; its 12 weights and the
+ * initial hidden and cell state as its constants. */
+#define LSTM_PLAN_SIZE 1528u
+#define LSTM_TENSORS_OFF 144u
+#define LSTM_OPS_OFF 208u
+#define LSTM_INDEX_OFF 276u
+#define LSTM_SHAPES_OFF 296u
+#define LSTM_WEIGHTS_OFF 344u
+#define LSTM_QUANT_OFF 1392u
+#define LSTM_ATTRS_OFF 1468u
+/* Its int8 form adds 104 bytes of parameters, then a state section for the cell. */
+#define LSTM_S8_STATE_OFF 1628u
+#define LSTM_S8_PLAN_SIZE 1676u
+
+static void build_stateless_lstm_plan(uint8_t *buf, int time_major)
+{
+    enum { B = 2, S = 3, F = 4, H = 5 };
+    plan_builder_t builder = plan_builder_begin(buf, LSTM_PLAN_SIZE, TIGRIS_SCHEMA_VERSION);
+    tigris_file_header_t *h = builder.header;
+    h->num_tensors = 4;
+    h->num_ops = h->num_stages = 1;
+    h->num_weights = 14;
+    h->num_quant_params = 4;
+    h->num_model_inputs = 1;
+    h->num_model_outputs = 3;
+    h->model_io_off = 5;
+    plan_builder_section(&builder, 0u, TIGRIS_SEC_TENSORS, LSTM_TENSORS_OFF);
+    plan_builder_section(&builder, 1u, TIGRIS_SEC_OPS, LSTM_OPS_OFF);
+    plan_builder_section(&builder, 2u, TIGRIS_SEC_STAGES, 248u);
+    plan_builder_section(&builder, 3u, TIGRIS_SEC_INDEX_POOL, LSTM_INDEX_OFF);
+    plan_builder_section(&builder, 4u, TIGRIS_SEC_SHAPE_POOL, LSTM_SHAPES_OFF);
+    plan_builder_section(&builder, 5u, TIGRIS_SEC_STRINGS, 336u);
+    plan_builder_section(&builder, 6u, TIGRIS_SEC_WEIGHTS, LSTM_WEIGHTS_OFF);
+    plan_builder_section(&builder, 7u, TIGRIS_SEC_QUANT_PARAMS, LSTM_QUANT_OFF);
+    plan_builder_section(&builder, 8u, TIGRIS_SEC_OP_ATTRIBUTES, LSTM_ATTRS_OFF);
+    plan_finish(buf);
+    const uint16_t quant_header[2] = {4u, 1u};
+    memcpy(buf + LSTM_QUANT_OFF, quant_header, sizeof(quant_header));
+    tigris_quant_param_t *q = (tigris_quant_param_t *)(buf + LSTM_QUANT_OFF + 4u);
+    for (int i = 0; i < 4; i++) {
+        q[i].scale = 0.125f;
+        q[i].num_channels = 1;
+        q[i].shift_off = 1;
+    }
+    const int32_t shapes[10] = {time_major ? S : B, time_major ? B : S, F,
+                                time_major ? S : B, time_major ? B : S, H, B, H, B, H};
+    memcpy(buf + LSTM_SHAPES_OFF, shapes, sizeof(shapes));
+    const uint8_t ranks[4] = {3u, 3u, 2u, 2u};
+    const uint16_t offsets[4] = {0u, 3u, 6u, 8u};
+    const uint32_t counts[4] = {B * S * F, B * S * H, B * H, B * H};
+    tigris_tensor_t *t = (tigris_tensor_t *)(buf + LSTM_TENSORS_OFF);
+    for (int i = 0; i < 4; i++) {
+        t[i].shape_off = offsets[i];
+        t[i].ndim = ranks[i];
+        t[i].dtype = 1;
+        t[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
+        t[i].size_bytes = counts[i] * 4u;
+        t[i].flags = i == 0 ? TIGRIS_TENSOR_MODEL_INPUT : TIGRIS_TENSOR_MODEL_OUTPUT;
+    }
+    tigris_op_t *op = (tigris_op_t *)(buf + LSTM_OPS_OFF);
+    op->op_type = TIGRIS_OP_LSTM;
+    op->num_inputs = 1;
+    op->num_outputs = 3;
+    op->outputs_off = 1;
+    op->weight_idx = op->bias_idx = TIGRIS_NO_WEIGHT;
+    tigris_stage_t *stage = (tigris_stage_t *)(buf + 248);
+    stage->ops_off = 4; stage->ops_count = 1;
+    stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
+    stage->chain_id = TIGRIS_NO_CHAIN;
+    const uint16_t indices[9] = {0, 1, 2, 3, 0, 0, 1, 2, 3};
+    memcpy(buf + LSTM_INDEX_OFF, indices, sizeof(indices));
+    tigris_weight_entry_t *weights = (tigris_weight_entry_t *)(buf + LSTM_WEIGHTS_OFF);
+    uint32_t at = 0u;
+    for (uint16_t k = 0; k < 14u; k++) {
+        weights[k].offset = at;
+        weights[k].size_bytes = k < 4u ? H * F * 4 : (k < 8u ? H * H * 4 : (k < 12u ? H * 4 : B * H * 4));
+        at += weights[k].size_bytes;
+        memcpy(buf + LSTM_ATTRS_OFF + 20u + 2u * k, &k, 2u);
+    }
+    const uint16_t count = 2;
+    memcpy(buf + LSTM_ATTRS_OFF, &count, sizeof(count));
+    const tigris_op_attribute_t attrs[2] = {{0, TIGRIS_OP_ATTR_CONSTANTS, 28, 0},
+                                            {0, TIGRIS_OP_ATTR_LSTM, 8, 28}};
+    memcpy(buf + LSTM_ATTRS_OFF + 4u, attrs, sizeof(attrs));
+    const int32_t major = time_major;
+    memcpy(buf + LSTM_ATTRS_OFF + 48u, &major, sizeof(major));
+}
+
+/* Loads `buf` after writing `value` at `offset`, then restores the old bytes. */
+static tigris_error_t lstm_load_with(uint8_t *buf, size_t offset, const void *value, size_t length)
+{
+    uint8_t saved[4];
+    tigris_plan_t plan;
+    memcpy(saved, buf + offset, length);
+    memcpy(buf + offset, value, length);
+    tigris_error_t result = tigris_plan_load(buf, LSTM_PLAN_SIZE, &plan);
+    memcpy(buf + offset, saved, length);
+    return result;
+}
+
+static void test_stateless_lstm_loader_contract(void)
+{
+    _Alignas(16) uint8_t buf[LSTM_PLAN_SIZE];
+    tigris_plan_t plan;
+    const size_t listed = LSTM_ATTRS_OFF + 7u, params = LSTM_ATTRS_OFF + 48u;
+    const size_t initial_size = LSTM_WEIGHTS_OFF + 12u * sizeof(tigris_weight_entry_t) +
+                                offsetof(tigris_weight_entry_t, size_bytes);
+    const size_t inputs = LSTM_OPS_OFF + offsetof(tigris_op_t, num_inputs);
+    const uint8_t twelve = 24u, thirteen = 26u, two = 2u;
+    const int32_t zero = 0, one = 1;
+    const uint32_t short_state = 5u * 4u;
+    for (int time_major = 0; time_major < 2; time_major++) {
+        build_stateless_lstm_plan(buf, time_major);
+        TEST_ASSERT_EQ(tigris_plan_load(buf, LSTM_PLAN_SIZE, &plan), TIGRIS_OK,
+                       "Lstm without state loads with its initial states");
+        TEST_ASSERT_EQ(lstm_load_with(buf, listed, &twelve, 1u), TIGRIS_OK,
+                       "Lstm without state loads without initial states");
+        TEST_ASSERT_EQ(lstm_load_with(buf, listed, &thirteen, 1u), TIGRIS_ERR_BAD_OPERATOR,
+                       "Lstm without state takes both initial states or neither");
+        TEST_ASSERT_EQ(lstm_load_with(buf, initial_size, &short_state, 4u), TIGRIS_ERR_BAD_OPERATOR,
+                       "Lstm initial states span the batch");
+        TEST_ASSERT_EQ(lstm_load_with(buf, params, time_major ? &zero : &one, 4u),
+                       TIGRIS_ERR_BAD_OPERATOR, "Lstm reads its sequence in the stated order");
+        TEST_ASSERT_EQ(lstm_load_with(buf, inputs, &two, 1u), TIGRIS_ERR_BAD_OPERATOR,
+                       "Lstm takes the sequence alone or with both states");
+        /* An int8 Lstm as its contract asks: int8 weights, int32 biases, 112
+         * bytes of parameters and an int16 cell, which a plan holds only as a
+         * variable. Only the missing state inputs are wrong. */
+        _Alignas(16) uint8_t encoded[LSTM_S8_PLAN_SIZE];
+        memset(encoded, 0, sizeof(encoded));
+        memcpy(encoded, buf, LSTM_PLAN_SIZE);
+        ((tigris_file_header_t *)encoded)->file_size = LSTM_S8_PLAN_SIZE;
+        ((tigris_file_header_t *)encoded)->num_model_outputs = 2;
+        tigris_section_entry_t *dir = (tigris_section_entry_t *)(encoded + sizeof(tigris_file_header_t));
+        dir[9].type = TIGRIS_SEC_STATE;
+        dir[9].offset = LSTM_S8_STATE_OFF;
+        dir[10].type = TIGRIS_SEC_MEMORY;
+        dir[10].offset = LSTM_S8_PLAN_SIZE - (uint32_t)sizeof(tigris_memory_t);
+        tigris_tensor_t *e = (tigris_tensor_t *)(encoded + LSTM_TENSORS_OFF);
+        for (uint16_t i = 0u; i < 3u; i++) {
+            e[i].dtype = 3u;
+            e[i].quant_param_idx = i;
+            e[i].size_bytes /= 4u;
+        }
+        e[3].dtype = 5u;
+        e[3].flags = TIGRIS_TENSOR_STATE;
+        e[3].size_bytes /= 2u;
+        const uint16_t state_header[2] = {1u, 0u};
+        const uint32_t cell_bytes = e[3].size_bytes;
+        const tigris_state_entry_t cell = {3u, 0xFFFFu, 0u, cell_bytes, 8u + (uint32_t)sizeof(tigris_state_entry_t)};
+        memcpy(encoded + LSTM_S8_STATE_OFF, state_header, sizeof(state_header));
+        memcpy(encoded + LSTM_S8_STATE_OFF + 4u, &cell_bytes, sizeof(cell_bytes));
+        memcpy(encoded + LSTM_S8_STATE_OFF + 8u, &cell, sizeof(cell));
+        tigris_weight_entry_t *w = (tigris_weight_entry_t *)(encoded + LSTM_WEIGHTS_OFF);
+        uint32_t at = 0u;
+        for (uint16_t k = 0u; k < 14u; k++) {
+            w[k].offset = at;
+            if (k < 8u) w[k].size_bytes /= 4u;
+            at += w[k].size_bytes;
+        }
+        encoded[listed] = twelve;
+        tigris_op_attribute_t *lstm = (tigris_op_attribute_t *)(encoded + LSTM_ATTRS_OFF + 4u) + 1;
+        lstm->data_len = 112u;
+        TEST_ASSERT_EQ(tigris_plan_load(encoded, LSTM_S8_PLAN_SIZE, &plan), TIGRIS_ERR_BAD_OPERATOR,
+                       "there is no int8 Lstm without state");
+    }
 }
 
 static void test_prelu_tiling_contract(void)
@@ -7524,8 +7943,11 @@ int main(void)
     test_leading_band_contract();
     test_activation_attribute_contract();
     test_gelu_attribute_contract();
+    test_hard_sigmoid_attribute_contract();
     test_activation_semantic_contract();
     test_prelu_loader_contract();
+    test_gru_loader_contract();
+    test_stateless_lstm_loader_contract();
     test_prelu_tiling_contract();
     test_activation_tiling_contract();
     test_convolution_semantic_guards();

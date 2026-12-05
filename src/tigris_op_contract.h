@@ -133,6 +133,8 @@ _Static_assert((uint32_t)TIGRIS_OP_DETECTION_POSTPROCESS == 89u, "operator opcod
 _Static_assert((uint32_t)TIGRIS_OP_QUANTIZE == 90u, "operator opcode");
 _Static_assert((uint32_t)TIGRIS_OP_DEQUANTIZE == 91u, "operator opcode");
 _Static_assert((uint32_t)TIGRIS_OP_GELU == 92u, "operator opcode");
+_Static_assert((uint32_t)TIGRIS_OP_GRU == 93u, "operator opcode");
+_Static_assert((uint32_t)TIGRIS_OP_HARD_SIGMOID == 94u, "operator opcode");
 #endif
 
 static tigris_error_t validate_contract_abs(const tigris_plan_t *plan,
@@ -165,6 +167,10 @@ static tigris_error_t validate_contract_gelu(const tigris_plan_t *plan,
                                          const tigris_op_t *op, uint16_t op_index);
 static tigris_error_t validate_contract_global_max(const tigris_plan_t *plan,
                                          const tigris_op_t *op, uint16_t op_index);
+static tigris_error_t validate_contract_gru(const tigris_plan_t *plan,
+                                         const tigris_op_t *op, uint16_t op_index);
+static tigris_error_t validate_contract_hard_sigmoid(const tigris_plan_t *plan,
+                                         const tigris_op_t *op, uint16_t op_index);
 static tigris_error_t validate_contract_hardswish(const tigris_plan_t *plan,
                                          const tigris_op_t *op, uint16_t op_index);
 static tigris_error_t validate_contract_if(const tigris_plan_t *plan,
@@ -196,7 +202,7 @@ static tigris_error_t validate_contract_svdf(const tigris_plan_t *plan,
 
 static const tigris_op_contract_t *tigris_op_contract(uint8_t opcode)
 {
-    static const tigris_op_contract_t rows[(uint32_t)TIGRIS_OP_GELU + 1u] = {
+    static const tigris_op_contract_t rows[(uint32_t)TIGRIS_OP_HARD_SIGMOID + 1u] = {
         [TIGRIS_OP_CONV] = {{{0u, 0u, 0u}, 0u}, 1u, 1u, 1u, 1u, 0x00000000u, 0x00000000u, TIGRIS_CONTRACT_SPATIAL | TIGRIS_CONTRACT_FUSED, 0u, TIGRIS_KERNEL_F32_CONV, TIGRIS_KERNEL_S8_CONV, TIGRIS_KERNEL_I32, validate_contract_conv},
         [TIGRIS_OP_DEPTHWISE] = {{{0u, 0u, 0u}, 0u}, 1u, 1u, 1u, 1u, 0x00000000u, 0x00000000u, TIGRIS_CONTRACT_SPATIAL | TIGRIS_CONTRACT_FUSED, 0u, TIGRIS_KERNEL_F32_DEPTHWISE, TIGRIS_KERNEL_S8_DEPTHWISE, TIGRIS_KERNEL_I32, validate_contract_conv},
         [TIGRIS_OP_RELU] = {{{0u, 0u, 0u}, 0u}, 1u, 1u, 1u, 1u, 0x00000000u, 0x00000000u, TIGRIS_CONTRACT_AXIS_UNARY | TIGRIS_CONTRACT_ROW | TIGRIS_CONTRACT_HEIGHT, 0u, TIGRIS_KERNEL_F32_RELU, TIGRIS_KERNEL_S8_RELU, TIGRIS_KERNEL_I32, validate_contract_relu},
@@ -282,13 +288,15 @@ static const tigris_op_contract_t *tigris_op_contract(uint8_t opcode)
         [TIGRIS_OP_ADD_N] = {{{0u, 0u, 0u}, 0u}, 1u, 255u, 1u, 1u, 0x00000000u, 0x00000000u, TIGRIS_CONTRACT_AXIS_BINARY | TIGRIS_CONTRACT_ROW | TIGRIS_CONTRACT_HEIGHT, 0u, TIGRIS_KERNEL_F32_ADD_N, TIGRIS_KERNEL_S8_ADD_N, TIGRIS_KERNEL_I32, validate_contract_equal},
         [TIGRIS_OP_REDUCE_ALL] = {{{9u, 9u, 9u}, 9u}, 1u, 1u, 1u, 1u, 0x00000040u, 0x00000040u, 0u, 0u, TIGRIS_KERNEL_F32_REDUCE_ALL, TIGRIS_KERNEL_S8_REDUCE_ALL, TIGRIS_KERNEL_I32, validate_contract_arg_max},
         [TIGRIS_OP_SVDF] = {{{0u, 254u, 254u}, 254u}, 2u, 2u, 2u, 2u, 0x0000c000u, 0x00000000u, TIGRIS_CONTRACT_FUSED_FLOAT, 0u, TIGRIS_KERNEL_F32_SVDF, TIGRIS_KERNEL_S8_SVDF, TIGRIS_KERNEL_I32, validate_contract_svdf},
-        [TIGRIS_OP_LSTM] = {{{0u, 254u, 254u}, 254u}, 3u, 3u, 3u, 3u, 0x00014000u, 0x00000000u, 0u, 0u, TIGRIS_KERNEL_F32_LSTM, TIGRIS_KERNEL_S8_LSTM, TIGRIS_KERNEL_I32, validate_contract_lstm},
+        [TIGRIS_OP_LSTM] = {{{0u, 254u, 254u}, 254u}, 1u, 3u, 3u, 3u, 0x00014000u, 0x00000000u, 0u, 0u, TIGRIS_KERNEL_F32_LSTM, TIGRIS_KERNEL_S8_LSTM, TIGRIS_KERNEL_I32, validate_contract_lstm},
         [TIGRIS_OP_IF] = {{{9u, 251u, 251u}, 251u}, 1u, 255u, 1u, 255u, 0x00020000u, 0x00000000u, 0u, 1u, 1u, 1u, 1u, validate_contract_if},
         [TIGRIS_OP_WHILE] = {{{251u, 251u, 251u}, 251u}, 1u, 255u, 1u, 255u, 0x00024000u, 0x00000000u, 0u, 1u, 1u, 1u, 1u, validate_contract_if},
         [TIGRIS_OP_DETECTION_POSTPROCESS] = {{{0u, 0u, 0u}, 1u}, 2u, 2u, 5u, 5u, 0x00044000u, 0x00000000u, 0u, 0u, TIGRIS_KERNEL_F32_DETECTION_POSTPROCESS, TIGRIS_KERNEL_S8_DETECTION_POSTPROCESS, TIGRIS_KERNEL_I32, validate_contract_detection_postprocess},
         [TIGRIS_OP_QUANTIZE] = {{{250u, 250u, 250u}, 0u}, 1u, 1u, 1u, 1u, 0x00000000u, 0x00000000u, TIGRIS_CONTRACT_AXIS_UNARY | TIGRIS_CONTRACT_ROW | TIGRIS_CONTRACT_HEIGHT, 0u, TIGRIS_KERNEL_F32_QUANTIZE, TIGRIS_KERNEL_S8_QUANTIZE, TIGRIS_KERNEL_I32, validate_contract_quantize},
         [TIGRIS_OP_DEQUANTIZE] = {{{0u, 0u, 0u}, 1u}, 1u, 1u, 1u, 1u, 0x00000000u, 0x00000000u, TIGRIS_CONTRACT_AXIS_UNARY | TIGRIS_CONTRACT_ROW | TIGRIS_CONTRACT_HEIGHT, 0u, TIGRIS_KERNEL_F32_DEQUANTIZE, TIGRIS_KERNEL_S8_DEQUANTIZE, TIGRIS_KERNEL_I32, validate_contract_quantize},
         [TIGRIS_OP_GELU] = {{{0u, 0u, 0u}, 0u}, 1u, 1u, 1u, 1u, 0x00080000u, 0x00000000u, TIGRIS_CONTRACT_AXIS_UNARY | TIGRIS_CONTRACT_ROW | TIGRIS_CONTRACT_HEIGHT, 0u, TIGRIS_KERNEL_F32_GELU, TIGRIS_KERNEL_S8_GELU, TIGRIS_KERNEL_I32, validate_contract_gelu},
+        [TIGRIS_OP_GRU] = {{{0u, 0u, 0u}, 0u}, 1u, 1u, 2u, 3u, 0x00204000u, 0x00000000u, 0u, 0u, TIGRIS_KERNEL_F32_GRU, TIGRIS_KERNEL_S8_GRU, TIGRIS_KERNEL_I32, validate_contract_gru},
+        [TIGRIS_OP_HARD_SIGMOID] = {{{0u, 0u, 0u}, 0u}, 1u, 1u, 1u, 1u, 0x00400000u, 0x00400000u, TIGRIS_CONTRACT_AXIS_UNARY | TIGRIS_CONTRACT_ROW | TIGRIS_CONTRACT_HEIGHT, 0u, TIGRIS_KERNEL_F32_HARD_SIGMOID, TIGRIS_KERNEL_S8_HARD_SIGMOID, TIGRIS_KERNEL_I32, validate_contract_hard_sigmoid},
     };
     const tigris_op_contract_t *result = NULL;
     if (opcode < sizeof(rows) / sizeof(rows[0]))
@@ -298,7 +306,7 @@ static const tigris_op_contract_t *tigris_op_contract(uint8_t opcode)
 
 static const tigris_attribute_contract_t *tigris_attribute_contract(uint8_t kind)
 {
-    static const tigris_attribute_contract_t rows[21u] = {
+    static const tigris_attribute_contract_t rows[23u] = {
         [1] = {0u, 255u, 1u},
         [2] = {4u, 4u, 1u},
         [3] = {4u, 4u, 1u},
@@ -319,6 +327,8 @@ static const tigris_attribute_contract_t *tigris_attribute_contract(uint8_t kind
         [18] = {32u, 32u, 1u},
         [19] = {1u, 1u, 1u},
         [20] = {4u, 24u, 4u},
+        [21] = {8u, 8u, 1u},
+        [22] = {8u, 8u, 1u},
     };
     const tigris_attribute_contract_t *result = NULL;
     if (kind < sizeof(rows) / sizeof(rows[0]))

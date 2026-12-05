@@ -3170,6 +3170,19 @@ int tigris_accel_row_band(
     return 1;
 }
 
+int32_t tigris_accel_next_aligned_band(int32_t band, int32_t row_bytes,
+                                       uint32_t align)
+{
+    if (band <= 1 || row_bytes <= 0 || align == 0u ||
+        (align & (align - 1u)) != 0u)
+        return 0;
+    uint32_t step = 1u;
+    while (((step * (uint32_t)row_bytes) & (align - 1u)) != 0u)
+        step <<= 1;
+    int32_t half = band / 2;
+    return half - (int32_t)((uint32_t)half % step);
+}
+
 void tigris_accel_tile_view(
     const tigris_op_t        *op,
     const tigris_mem_t       *mem,

@@ -57,6 +57,18 @@ static int8_t quantize_level(float rounded, const tigris_quant_param_t *quant)
     return (int8_t)level;
 }
 
+static float round_half_even(float scaled)
+{
+    const float whole = truncf(scaled);
+    const float half = whole * 0.5f;
+    float rounded = roundf(scaled);
+    /* scaled - whole is exact (Sterbenz), so it is 0.5 only at a tie; an even
+     * whole is the even neighbor, an odd one leaves roundf's. */
+    if (fabsf(scaled - whole) == 0.5f && truncf(half) == half)
+        rounded = whole;
+    return rounded;
+}
+
 int8_t tigris_quantize_value(float value, const tigris_quant_param_t *quant)
 {
     /* roundf rounds half away from zero exactly, as std::round does; adding
@@ -66,21 +78,23 @@ int8_t tigris_quantize_value(float value, const tigris_quant_param_t *quant)
 
 int8_t tigris_quantize_value_even(float value, const tigris_quant_param_t *quant)
 {
-    const float scaled = value / quant->scale;
-    const float whole = truncf(scaled);
-    const float half = whole * 0.5f;
-    float rounded = roundf(scaled);
-    /* scaled - whole is exact (Sterbenz), so it is 0.5 only at a tie; an even
-     * whole is the even neighbor, an odd one leaves roundf's. */
-    if (fabsf(scaled - whole) == 0.5f && truncf(half) == half)
-        rounded = whole;
-    return quantize_level(rounded, quant);
+    return quantize_level(round_half_even(value / quant->scale), quant);
 }
 
 bool tigris_plan_quantizes_ties_even(const tigris_plan_t *plan)
 {
     return plan->header->version >= TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE &&
            (plan->header->flags & TIGRIS_FLAG_QUANTIZE_TIES_EVEN) != 0u;
+}
+
+int8_t tigris_plan_quantize_value(const tigris_plan_t *plan, float value,
+                                  const tigris_quant_param_t *quant)
+{
+    const bool reciprocal = plan->header->version >= TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE &&
+                            (plan->header->flags & TIGRIS_FLAG_QUANTIZE_RECIPROCAL) != 0u;
+    const float scaled = reciprocal ? value * (1.0f / quant->scale) : value / quant->scale;
+    return quantize_level(tigris_plan_quantizes_ties_even(plan) ? round_half_even(scaled)
+                                                               : roundf(scaled), quant);
 }
 
 
@@ -240,13 +254,8 @@ tigris_error_t tigris_input_write(
 
     const float *in = (const float *)src;
     int8_t *out = (int8_t *)dst;
-    if (tigris_plan_quantizes_ties_even(plan)) {
-        for (uint32_t i = 0u; i < elements; i++)
-            out[i] = tigris_quantize_value_even(in[i], quant);
-    } else {
-        for (uint32_t i = 0u; i < elements; i++)
-            out[i] = tigris_quantize_value(in[i], quant);
-    }
+    for (uint32_t i = 0u; i < elements; i++)
+        out[i] = tigris_plan_quantize_value(plan, in[i], quant);
     return TIGRIS_OK;
 }
 

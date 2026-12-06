@@ -2702,6 +2702,59 @@ static void test_quantize_from_float_follows_the_plan_rule(void)
     }
 }
 
+/* QUANTIZE scales by division or, under TIGRIS_FLAG_QUANTIZE_RECIPROCAL, by the
+ * float32 reciprocal of the scale. At scale 0.00783927 these inputs land on
+ * either side of a half depending on which, so all four rules differ. */
+static void test_quantize_by_the_reciprocal(void)
+{
+    printf("  test_quantize_by_the_reciprocal...\n");
+    enum { N = 4 };
+    const float x[N] = {-0x1.4d233ap-2f, 0x1.5b2f84p-1f, 0x1.5f3304p-1f, 0x1.1efae0p-1f};
+    static const struct { uint32_t flags; int8_t expected[N]; } rules[] = {
+        {0u, {-42, 87, 88, 72}},
+        {TIGRIS_FLAG_QUANTIZE_TIES_EVEN, {-42, 87, 88, 72}},
+        {TIGRIS_FLAG_QUANTIZE_RECIPROCAL, {-41, 87, 87, 71}},
+        {TIGRIS_FLAG_QUANTIZE_RECIPROCAL | TIGRIS_FLAG_QUANTIZE_TIES_EVEN, {-41, 86, 87, 71}},
+    };
+    for (size_t r = 0; r < sizeof(rules) / sizeof(rules[0]); r++) {
+        tigris_file_header_t header = {0};
+        tigris_tensor_t tensors[2] = {{0}};
+        tigris_op_t op = {0};
+        tigris_plan_t plan = {0};
+        tigris_mem_t mem = {0};
+        tigris_quant_param_t quant = {0};
+        int32_t shapes[2] = {N, N};
+        int8_t output[N] = {0};
+        void *pointers[] = {(void *)x, output};
+        uint16_t indices[] = {0, 1};
+        quant.scale = 0.00783927f;
+        quant.num_channels = 1;
+        header.version = TIGRIS_SCHEMA_VERSION_V12;
+        header.flags = rules[r].flags;
+        header.num_tensors = 2;
+        header.num_ops = 1;
+        header.num_quant_params = 1;
+        tensors[0] = (tigris_tensor_t){0, (uint32_t)sizeof(x), 0, 1, 1, 0, TIGRIS_NO_QUANT_PARAM, 0};
+        tensors[1] = (tigris_tensor_t){0, (uint32_t)N, 1, 1, 3, 0, 0, 0};
+        op.op_type = TIGRIS_OP_QUANTIZE;
+        op.num_inputs = op.num_outputs = 1;
+        op.outputs_off = 1;
+        op.weight_idx = op.bias_idx = TIGRIS_NO_WEIGHT;
+        plan.header = &header;
+        plan.tensors = tensors;
+        plan.ops = &op;
+        plan.shape_pool = shapes;
+        plan.index_pool = indices;
+        plan.quant_params = &quant;
+        plan.num_quant_params = 1;
+        mem.tensor_ptrs = pointers;
+        mem.num_tensors = 2;
+        TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "float32 quantize runs");
+        for (int i = 0; i < N; i++)
+            TEST_ASSERT(output[i] == rules[r].expected[i], "float32 quantize scales as the plan states");
+    }
+}
+
 /* REDUCE_ALL: true where every element along the axis is true. */
 static void test_reduce_all(void)
 {
@@ -2890,6 +2943,7 @@ int main(void)
     test_bool_goldens();
     test_cast_bool_to_int8();
     test_quantize_from_float_follows_the_plan_rule();
+    test_quantize_by_the_reciprocal();
     test_reduce_all();
     test_movement_goldens();
     printf("TiGrIS Kernel Tests\n\n");

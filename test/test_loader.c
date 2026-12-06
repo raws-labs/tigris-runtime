@@ -4803,6 +4803,43 @@ static void test_hard_sigmoid_attribute_contract(void)
                    "HardSigmoid requires its parameters");
 }
 
+/* An int8 table reads its input's scale and zero point only, so the input may
+ * carry a per-channel producer's requantization; the output is per tensor. */
+static void test_table_activation_encodings(void)
+{
+    _Alignas(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
+    tigris_plan_t plan;
+    const uint8_t kinds[] = {TIGRIS_OP_GELU, TIGRIS_OP_HARD_SIGMOID};
+    const float hard_sigmoid[2] = {1.0f / 6.0f, 0.5f};
+    for (size_t k = 0; k < sizeof(kinds); k++) {
+        build_native_reduction_plan(buf, TIGRIS_OP_CUMSUM, 1, 0);
+        const tigris_file_header_t *header = (const tigris_file_header_t *)buf;
+        uint32_t attrs_off = NATIVE_ATTRS_OFF(1);
+        ((tigris_op_t *)(buf + SEMANTIC_OPS_OFF + 8u))->op_type = kinds[k];
+        uint16_t count = 1u;
+        memcpy(buf + attrs_off, &count, sizeof(count));
+        tigris_op_attribute_t *attr = (tigris_op_attribute_t *)(buf + attrs_off + 4u);
+        uint8_t *data = buf + attrs_off + 4u + sizeof(*attr);
+        if (k == 0u) {
+            *attr = (tigris_op_attribute_t){0, TIGRIS_OP_ATTR_GELU_APPROXIMATE, 1, 0};
+            data[0] = 0;
+        } else {
+            *attr = (tigris_op_attribute_t){0, TIGRIS_OP_ATTR_HARD_SIGMOID, sizeof(hard_sigmoid), 0};
+            memcpy(data, hard_sigmoid, sizeof(hard_sigmoid));
+        }
+        TEST_ASSERT_EQ(tigris_plan_load(buf, header->file_size, &plan), TIGRIS_OK,
+                       "int8 table activation loads");
+        tigris_quant_param_t *quant = (tigris_quant_param_t *)(buf + ELEMENTWISE_QUANT_OFF + 4u);
+        for (uint16_t t = 0; t < 2u; t++) {
+            quant[t].num_channels = 2; quant[t].shift_off = 2;
+            TEST_ASSERT_EQ(tigris_plan_load(buf, header->file_size, &plan),
+                           t == 0u ? TIGRIS_OK : TIGRIS_ERR_BAD_OPERATOR,
+                           "int8 table reads a per-channel producer's output; its own output is per tensor");
+            quant[t].num_channels = 1; quant[t].shift_off = 1;
+        }
+    }
+}
+
 static void test_activation_attribute_contract(void)
 {
     _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
@@ -6487,7 +6524,9 @@ static void test_header_flags(void)
          "schema 12 with ties to even loads"},
         {TIGRIS_SCHEMA_VERSION_V12, TIGRIS_FLAG_XIP | TIGRIS_FLAG_QUANTIZE_TIES_EVEN, TIGRIS_OK,
          "schema 12 with both flags loads"},
-        {TIGRIS_SCHEMA_VERSION_V12, 0x00000004u, TIGRIS_ERR_BAD_VERSION,
+        {TIGRIS_SCHEMA_VERSION_V12, TIGRIS_FLAG_QUANTIZE_TIES_EVEN | TIGRIS_FLAG_QUANTIZE_RECIPROCAL,
+         TIGRIS_OK, "schema 12 with the reciprocal scaling loads"},
+        {TIGRIS_SCHEMA_VERSION_V12, 0x00000008u, TIGRIS_ERR_BAD_VERSION,
          "schema 12 refuses an unknown flag"},
         {TIGRIS_SCHEMA_VERSION_V12, TIGRIS_FLAG_QUANTIZE_TIES_EVEN | 0x80000000u, TIGRIS_ERR_BAD_VERSION,
          "schema 12 refuses an unknown flag beside a known one"},
@@ -7944,6 +7983,7 @@ int main(void)
     test_activation_attribute_contract();
     test_gelu_attribute_contract();
     test_hard_sigmoid_attribute_contract();
+    test_table_activation_encodings();
     test_activation_semantic_contract();
     test_prelu_loader_contract();
     test_gru_loader_contract();

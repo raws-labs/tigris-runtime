@@ -1138,8 +1138,7 @@ int tigris_bool_execute(const tigris_plan_t *plan, const tigris_op_t *op,
             if (q == NULL || !(q->scale > 0.0f) || q->zero_point < -128 || q->zero_point > 127)
                 return -1;
             levels[0] = (int8_t)q->zero_point;
-            levels[1] = tigris_plan_quantizes_ties_even(plan) ? tigris_quantize_value_even(1.0f, q)
-                                                             : tigris_quantize_value(1.0f, q);
+            levels[1] = tigris_plan_quantize_value(plan, 1.0f, q);
         }
         for (uint32_t i = 0u; i < count; i++) {
             if (x[i] > 1u) return -1;
@@ -1576,13 +1575,11 @@ int tigris_quantize_execute(const tigris_plan_t *plan, const tigris_op_t *op, ti
         x += (size_t)mem->tile.in_row_start * row * (quantize ? sizeof(float) : 1u);
         y += (size_t)mem->tile.out_row_start * row * (quantize ? 1u : sizeof(float));
     }
-    const bool even = tigris_plan_quantizes_ties_even(plan);
     for (uint32_t i = 0u; i < count; i++) {
         if (quantize) {
             float value;
             memcpy(&value, x + (size_t)i * sizeof(value), sizeof(value));
-            ((int8_t *)y)[i] = even ? tigris_quantize_value_even(value, q)
-                                    : tigris_quantize_value(value, q);
+            ((int8_t *)y)[i] = tigris_plan_quantize_value(plan, value, q);
         } else {
             const int32_t level = (int32_t)((const int8_t *)x)[i];
             const float value = (float)((double)q->scale * (double)(level - q->zero_point));

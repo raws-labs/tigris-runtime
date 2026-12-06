@@ -1611,12 +1611,10 @@ static tigris_error_t validate_contract_gelu(const tigris_plan_t *plan,
     for (uint8_t d = 0; d < input->ndim; d++) {
         if (in_shape[d] != out_shape[d]) return TIGRIS_ERR_BAD_OPERATOR;
     }
-    if (dtype == 3u) {
-        const tigris_quant_param_t *iq = tigris_tensor_quant(plan, input);
-        const tigris_quant_param_t *oq = tigris_tensor_quant(plan, output);
-        if (iq == NULL || oq == NULL || iq->num_channels != 1u || oq->num_channels != 1u)
-            return TIGRIS_ERR_BAD_OPERATOR;
-    }
+    if (dtype == 3u &&
+        (tigris_tensor_quant(plan, input) == NULL || tigris_tensor_quant(plan, output) == NULL ||
+         !quant_channels_fit(plan, output, 1)))
+        return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
 
@@ -1638,7 +1636,8 @@ static tigris_error_t validate_contract_hard_sigmoid(const tigris_plan_t *plan,
         if (in_shape[d] != out_shape[d]) return TIGRIS_ERR_BAD_OPERATOR;
     }
     if (input->dtype == 3u &&
-        (tigris_tensor_quant(plan, input) == NULL || tigris_tensor_quant(plan, output) == NULL))
+        (tigris_tensor_quant(plan, input) == NULL || tigris_tensor_quant(plan, output) == NULL ||
+         !quant_channels_fit(plan, output, 1)))
         return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
@@ -2294,7 +2293,8 @@ static tigris_error_t load_header_and_directory(tigris_load_state_t *ctx)
 
     /* A flag this runtime does not know may change what the plan computes. */
     if (ctx->hdr->version >= TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE &&
-        (ctx->hdr->flags & ~(TIGRIS_FLAG_XIP | TIGRIS_FLAG_QUANTIZE_TIES_EVEN)) != 0u)
+        (ctx->hdr->flags & ~(TIGRIS_FLAG_XIP | TIGRIS_FLAG_QUANTIZE_TIES_EVEN |
+                             TIGRIS_FLAG_QUANTIZE_RECIPROCAL)) != 0u)
         return TIGRIS_ERR_BAD_VERSION;
 
     if (ctx->hdr->file_size != ctx->buf_len)

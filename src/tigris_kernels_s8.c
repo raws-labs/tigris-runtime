@@ -772,9 +772,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_relu6_s8(
     out_qp.scale = q.out_scale;
     out_qp.zero_point = q.out_zp;
     int8_t lo = clamp_s8(q.out_zp);  /* quantized 0 */
-    int8_t hi = tigris_plan_quantizes_ties_even(plan)
-        ? tigris_quantize_value_even(6.0f, &out_qp)
-        : tigris_quantize_value(6.0f, &out_qp);  /* quantized 6 */
+    int8_t hi = tigris_plan_quantize_value(plan, 6.0f, &out_qp);  /* quantized 6 */
 
     uint32_t n = tigris_tile_numel(plan, ins[0], mem);
     apply_pointwise_row_offset_s8(plan, ins[0], mem, &X, &Y);
@@ -2117,12 +2115,10 @@ static TIGRIS_KERNEL_NOINLINE int kern_hard_sigmoid_s8(
     float params[2];
     if (iq == NULL || oq == NULL || tigris_hard_sigmoid_params(plan, op_index, params) < 0)
         return -1;
-    const bool even = tigris_plan_quantizes_ties_even(plan);
     int8_t lut[256];
     for (int32_t i = -128; i <= 127; i++) {
         float y = tigris_hard_sigmoid((float)(i - iq->zero_point) * iq->scale, params);
-        lut[(uint8_t)(int8_t)i] = even ? tigris_quantize_value_even(y, oq)
-                                       : tigris_quantize_value(y, oq);
+        lut[(uint8_t)(int8_t)i] = tigris_plan_quantize_value(plan, y, oq);
     }
     lut_apply_s8(plan, op, mem, lut);
     return 0;

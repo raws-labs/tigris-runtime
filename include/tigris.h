@@ -212,6 +212,11 @@ static inline uint32_t tigris_dtype_size(uint8_t dtype)
  * int8 to int8, and rounding a float32 intermediate inside a kernel, do not
  * follow it. */
 #define TIGRIS_FLAG_QUANTIZE_TIES_EVEN 0x00000002u
+/* Schema 12 and later: float32 quantizes to int8 by multiplying with the
+ * float32 reciprocal of the scale, as PyTorch's quantize_per_tensor and
+ * ExecuTorch's Cortex-M quantize do, instead of dividing by the scale. The
+ * rounding still follows TIGRIS_FLAG_QUANTIZE_TIES_EVEN. */
+#define TIGRIS_FLAG_QUANTIZE_RECIPROCAL 0x00000004u
 
 /* Fused activation types */
 #define TIGRIS_ACT_NONE   0
@@ -331,9 +336,8 @@ typedef enum {
      * float32 boxes [1, detections, 4], classes and scores [1, detections],
      * the count [1] and its working memory, as TFLite Micro does. */
     TIGRIS_OP_DETECTION_POSTPROCESS      = 89,
-    /* float32 to the int8 encoding of its output: a float32 division by the
-     * scale, rounded as TIGRIS_FLAG_QUANTIZE_TIES_EVEN states, plus the zero
-     * point, clamped. */
+    /* float32 to the int8 encoding of its output: scaled and rounded by the
+     * plan's quantize flags, plus the zero point, clamped. */
     TIGRIS_OP_QUANTIZE                   = 90,
     /* int8 to float32, as TFLite Micro's DEQUANTIZE: the scale times the
      * offset value, in double. Both carry float32 across the boundary of a
@@ -350,7 +354,7 @@ typedef enum {
     TIGRIS_OP_GRU                        = 93,
     /* max(0, min(1, alpha * x + beta)), as ONNX HardSigmoid. An int8 entry
      * dequantizes the code, computes it in float32 and quantizes the result
-     * as TIGRIS_FLAG_QUANTIZE_TIES_EVEN states. */
+     * by the plan's quantize flags. */
     TIGRIS_OP_HARD_SIGMOID               = 94,
     TIGRIS_OP_UNKNOWN           = 255,
 } tigris_op_type_t;

@@ -33,4 +33,13 @@ int8_t tigris_quantize_value_even(float value, const tigris_quant_param_t *quant
  */
 bool tigris_plan_quantizes_ties_even(const tigris_plan_t *plan);
 
+/**
+ * A float32 value in an int8 encoding by the plan's rule: divided by the scale,
+ * or multiplied by its float32 reciprocal under TIGRIS_FLAG_QUANTIZE_RECIPROCAL,
+ * rounded as tigris_plan_quantizes_ties_even() says, plus the zero point,
+ * clamped to int8.
+ */
+int8_t tigris_plan_quantize_value(const tigris_plan_t *plan, float value,
+                                  const tigris_quant_param_t *quant);
+
 #endif /* TIGRIS_IFACE_INTERNAL_H */

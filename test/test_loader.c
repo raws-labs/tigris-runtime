@@ -4112,6 +4112,39 @@ static void test_float_section(void)
     ops[1].outputs_off = 1;
     TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_OPERATOR,
                    "a float operator reads a float activation only after it is written");
+    /* A float32 model input starts a section: a float Relu reads it and a
+     * Quantize writes the int8 output. */
+    t[0].dtype = 1;
+    t[0].size_bytes = 16;
+    t[0].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
+    t[2].dtype = 3;
+    t[2].size_bytes = 4;
+    t[2].quant_param_idx = 0;
+    ops[0].op_type = TIGRIS_OP_RELU;
+    ops[0].inputs_off = 0;
+    ops[0].outputs_off = 1;
+    ops[1].op_type = TIGRIS_OP_QUANTIZE;
+    ops[1].inputs_off = 2;
+    ops[1].outputs_off = 3;
+    error = tigris_plan_load(buf, sizeof(buf), &plan);
+    TEST_ASSERT_EQ(error, TIGRIS_OK, "a float32 model input starts a float section");
+    if (error != TIGRIS_OK) return;
+    _Alignas(32) float given[4] = {-1.0f, 0.5f, 2.0f, 40.0f};
+    int8_t encoded[4];
+    ptrs[0] = given; ptrs[1] = real; ptrs[2] = encoded;
+    TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &plan.ops[0], 0, &mem, NULL), 0,
+                   "float Relu reads the float32 model input");
+    TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &plan.ops[1], 1, &mem, NULL), 0,
+                   "Quantize ends the float section");
+    const int8_t quantized[4] = {0, 2, 8, 127};
+    TEST_ASSERT(memcmp(encoded, quantized, sizeof(quantized)) == 0, "int8 output after the section");
+    ops[0].op_type = TIGRIS_OP_QUANTIZE;
+    t[1].dtype = 3;
+    t[1].size_bytes = 4;
+    t[1].quant_param_idx = 0;
+    ops[1].op_type = TIGRIS_OP_RELU;
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_OK,
+                   "a float32 model input a Quantize reads still loads");
 }
 
 static void test_operator_semantic_guards(void)

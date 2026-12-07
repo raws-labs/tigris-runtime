@@ -1232,12 +1232,15 @@ static int subgraph_input(const tigris_plan_t *plan, uint16_t t)
     return 0;
 }
 
-/* A float activation of an int8 plan is in a float section: an operator
- * placed before index `before` writes it and is a Dequantize, an If, a While,
- * or a float operator without int8 operands, whose own operands are checked
- * in its turn. Operators run in index order, so an operand is written first. */
+/* A float activation of an int8 plan is in a float section: it is a model
+ * input, or an operator placed before index `before` writes it and is a
+ * Dequantize, an If, a While, or a float operator without int8 operands, whose
+ * own operands are checked in its turn. Operators run in index order, so an
+ * operand is written first. */
 static int float_section_written(const tigris_plan_t *plan, uint16_t tensor, uint16_t before)
 {
+    for (uint8_t i = 0u; i < plan->header->num_model_inputs; i++)
+        if (plan->model_inputs[i] == tensor) return 1;
     for (uint16_t n = 0u; n < before; n++) {
         const tigris_op_t *op = &plan->ops[n];
         const uint16_t *outs = tigris_op_outputs(plan, op);

@@ -26,7 +26,7 @@ extern "C" {
 /* Runtime release; scripts/check_version_sources.py holds it to the CMake project version. */
 #define TIGRIS_RUNTIME_VERSION_MAJOR 0
 #define TIGRIS_RUNTIME_VERSION_MINOR 15
-#define TIGRIS_RUNTIME_VERSION_PATCH 4
+#define TIGRIS_RUNTIME_VERSION_PATCH 5
 
 /* Keep in sync with tigris/src/tigris/emitters/binary/defs.py */
 

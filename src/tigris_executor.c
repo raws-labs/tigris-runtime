@@ -3156,8 +3156,7 @@ static tigris_exec_error_t chain_bands(
                 size_t spi = spatial_index(workspace, c, (uint16_t)sp_j);
                 int32_t ekh = workspace->sp_eff_khs[spi];
                 int32_t sh  = workspace->sp_strides[spi];
-                int32_t overlap = ekh > sh ? ekh - sh : 0;
-                cur_h = (cur_h - overlap) / sh;
+                cur_h = (cur_h - ekh) / sh + 1;
                 sp_j++;
             }
             const uint16_t *outs = tigris_op_outputs(plan, op);

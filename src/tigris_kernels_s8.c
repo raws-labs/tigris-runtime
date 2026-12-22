@@ -3156,6 +3156,85 @@ int tigris_accel_esp_pad_workspace_fits(
     return needed <= workspace_bytes;
 }
 
+int tigris_accel_esp_conv_tile_input_dims(
+    const tigris_plan_t *plan,
+    uint16_t             op_index,
+    int32_t              input_h,
+    int32_t              input_w,
+    int32_t              stride_h,
+    int32_t              stride_w,
+    int32_t              eff_kh,
+    int32_t              eff_kw,
+    int32_t             *tile_h,
+    int32_t             *tile_w)
+{
+    *tile_h = input_h;
+    *tile_w = input_w;
+    for (uint16_t s = 0; s < plan->header->num_stages; s++) {
+        const tigris_stage_t *st = &plan->stages[s];
+        const uint16_t *sops = tigris_stage_ops(plan, st);
+        int in_stage = 0;
+        for (uint16_t j = 0; j < st->ops_count; j++) {
+            if (sops[j] == op_index) {
+                in_stage = 1;
+                break;
+            }
+        }
+        if (!in_stage)
+            continue;
+
+        int32_t th;
+        int32_t tw = input_w;   /* width is tiled only on the 2D path */
+        if (st->chain_len > 0) {
+            /* Rows this op writes on an interior tile: the head's tile height
+             * carried back through every later spatial op of the chain. */
+            th = (int32_t)plan->stages[st->chain_id].chain_tile_h;
+            if (th < 1)
+                th = 1;   /* the executor runs a tile height of 0 as 1 */
+            int found = 0;
+            for (int32_t t = (int32_t)st->chain_id + (int32_t)st->chain_len - 1;
+                 !found && t >= (int32_t)s; t--) {
+                const tigris_stage_t *member = &plan->stages[t];
+                const uint16_t *mops = tigris_stage_ops(plan, member);
+                for (int32_t j = (int32_t)member->ops_count - 1; j >= 0; j--) {
+                    const tigris_op_t *later = &plan->ops[mops[j]];
+                    if (mops[j] == op_index) {
+                        found = 1;
+                        break;
+                    }
+                    if (tigris_height_spatial_op(later->op_type)) {
+                        int32_t lsh = later->spatial.stride_h ? later->spatial.stride_h : 1;
+                        int32_t ldh = later->spatial.dilation_h ? later->spatial.dilation_h : 1;
+                        th = (th - 1) * lsh + ((int32_t)later->spatial.kernel_h - 1) * ldh + 1;
+                    }
+                }
+            }
+        } else {
+            tigris_tile_plan_v10_t tp = tigris_stage_tiles(plan, st);
+            if (!tp.tileable)
+                return 0;           /* untiled stage: keep full dims */
+            th = (int32_t)(tp.output_band_extent ? tp.output_band_extent : tp.input_band_extent);
+            if (tp.axis == TIGRIS_TILE_AXIS_HW)   /* 2D: width also tiled */
+                tw = (int32_t)tp.output_width_extent;
+        }
+        if (th <= 0)
+            th = input_h;
+        if (tw <= 0)
+            tw = input_w;
+
+        int32_t cih = (th - 1) * stride_h + eff_kh;
+        int32_t ciw = (tw - 1) * stride_w + eff_kw;
+        if (cih < 1) cih = 1;
+        if (ciw < 1) ciw = 1;
+        if (cih > input_h) cih = input_h;
+        if (ciw > input_w) ciw = input_w;
+        *tile_h = cih;
+        *tile_w = ciw;
+        return 1;
+    }
+    return 0;
+}
+
 int tigris_accel_row_band(
     int32_t   in_h,
     uint16_t  pad_top,

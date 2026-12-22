@@ -13,3 +13,6 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # the panel and slows every pointwise convolution.
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# The runtime and the kernels run from flash and take turns in the instruction
+# cache; the 16 KB default evicts one for the other on every operator.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y

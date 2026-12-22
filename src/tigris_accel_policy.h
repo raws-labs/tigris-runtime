@@ -77,6 +77,28 @@ int tigris_accel_esp_pad_workspace_fits(
     uint32_t *required_bytes);
 
 /**
+ * Largest input rect an ESP-NN Conv sees in one call at inference.
+ *
+ * For an op in a tiled stage or chain this is the tile's input rect; edge
+ * tiles of a symmetric op are asymmetric, so the asymmetric-pad workspace is
+ * sized for this rect plus the op's pads. Otherwise it is the full tensor.
+ *
+ * @return 1 for an op in a tiled stage or chain, also when its rect clamps to
+ *         the full tensor, and 0 otherwise (*tile_h, *tile_w hold the full dims).
+ */
+int tigris_accel_esp_conv_tile_input_dims(
+    const tigris_plan_t *plan,
+    uint16_t             op_index,
+    int32_t              input_h,
+    int32_t              input_w,
+    int32_t              stride_h,
+    int32_t              stride_w,
+    int32_t              eff_kh,
+    int32_t              eff_kw,
+    int32_t             *tile_h,
+    int32_t             *tile_w);
+
+/**
  * Input window of a band of output rows of a padded 2D window op.
  *
  * Output rows [out_start, out_start + out_rows) of an op whose input holds

@@ -193,6 +193,16 @@ static void note_quant(const int32_t *multiplier, int32_t channels);
       (const data_dims_t *input_dims, const data_dims_t *filter_dims,          \
        const data_dims_t *output_dims, const dw_conv_params_t *conv_params),  \
       (input_dims, filter_dims, output_dims, conv_params), return, (void)0)    \
+    X(void, esp_nn_mul_broadcast_channel_s8_ansi,                              \
+      (const int8_t *input1_data, const int8_t *input2_per_ch,                 \
+       const int32_t input1_offset, const int32_t input2_offset,              \
+       int8_t *output, const int32_t out_offset, const int32_t out_mult,      \
+       const int32_t out_shift, const int32_t activation_min,                 \
+       const int32_t activation_max, const int32_t total_spatial,             \
+       const int32_t channels),                                                \
+      (input1_data, input2_per_ch, input1_offset, input2_offset, output,       \
+       out_offset, out_mult, out_shift, activation_min, activation_max,        \
+       total_spatial, channels), , (void)0)                                    \
     X(void, esp_nn_mul_elementwise_s8_ansi,                                    \
       (const int8_t *input1_data, const int8_t *input2_data,                   \
        const int32_t input1_offset, const int32_t input2_offset,              \

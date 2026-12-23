@@ -199,6 +199,20 @@ arm_cmsis_nn_status arm_avgpool_s8(const cmsis_nn_context *ctx, const cmsis_nn_p
 
 /* The binary stubs also compute their result, so the adapter output can be
  * compared with the s8 reference kernel. */
+static int32_t requantize(int32_t value, int32_t mult, int32_t shift)
+{
+    value *= 1 << (shift > 0 ? shift : 0);
+    value = (int32_t)(((int64_t)value * mult + ((int64_t)1 << 30)) >> 31);
+    int right = shift < 0 ? -shift : 0;
+    int32_t mask = (int32_t)(((int64_t)1 << right) - 1);
+    return (value >> right) + ((value & mask) > ((mask >> 1) + (value < 0)));
+}
+
+static int8_t clamp(int32_t value, int32_t low, int32_t high)
+{
+    return (int8_t)(value < low ? low : value > high ? high : value);
+}
+
 arm_cmsis_nn_status arm_elementwise_mul_s8(const int8_t *a, const int8_t *b, const int32_t a_offset,
     const int32_t b_offset, int8_t *y, const int32_t y_offset, const int32_t mult, const int32_t shift,
     const int32_t act_min, const int32_t act_max, const int32_t count)
@@ -218,13 +232,7 @@ arm_cmsis_nn_status arm_elementwise_mul_s8(const int8_t *a, const int8_t *b, con
     call.block_size = count;
     for (int32_t i = 0; i < count; i++) {
         int32_t product = ((int32_t)a[i] + a_offset) * ((int32_t)b[i] + b_offset);
-        product *= 1 << (shift > 0 ? shift : 0);
-        int32_t value = (int32_t)(((int64_t)product * mult + ((int64_t)1 << 30)) >> 31);
-        int right = shift < 0 ? -shift : 0;
-        int32_t mask = (1 << right) - 1;
-        value = (value >> right) + ((value & mask) > ((mask >> 1) + (value < 0)));
-        value += y_offset;
-        y[i] = (int8_t)(value < act_min ? act_min : value > act_max ? act_max : value);
+        y[i] = clamp(requantize(product, mult, shift) + y_offset, act_min, act_max);
     }
     return ARM_CMSIS_NN_SUCCESS;
 }
@@ -980,6 +988,56 @@ static void test_binary_dispatch(void)
     }
 }
 
+/* Mul by one value per channel on either side, on the whole tensor and on a
+ * rolled band that starts at row 2 of both buffers. */
+static void test_channel_mul_dispatch(void)
+{
+    tigris_file_header_t header = { .num_tensors = 3, .num_ops = 1 };
+    tigris_tensor_t tensors[3] = {0};
+    tigris_quant_param_t quant[3] = {0};
+    uint16_t indices[3] = {0, 1, 2};
+    int32_t shapes[12] = {1, 4, 4, 4, 1, 4, 4, 4, 1, 4, 4, 4};
+    tigris_op_t op = { .op_type = TIGRIS_OP_MUL, .num_inputs = 2, .num_outputs = 1, .outputs_off = 2,
+                       .weight_idx = TIGRIS_NO_WEIGHT, .bias_idx = TIGRIS_NO_WEIGHT };
+    tigris_plan_t plan = { .header = &header, .tensors = tensors, .ops = &op, .index_pool = indices,
+                          .shape_pool = shapes, .quant_params = quant, .num_quant_params = 3 };
+    for (uint16_t i = 0; i < 3; i++) {
+        tensors[i].dtype = 3; tensors[i].ndim = 4; tensors[i].shape_off = i * 4u;
+        tensors[i].quant_param_idx = i;
+        quant[i].scale = 0.125f; quant[i].zero_point = 5 * i - 17; quant[i].num_channels = 1;
+    }
+    int8_t a[64], b[64], reference[64], output[64];
+    for (int i = 0; i < 64; i++) { a[i] = (int8_t)(i * 4 - 128); b[i] = (int8_t)(127 - i * 3); }
+    void *ptrs[3] = {a, b, reference};
+    tigris_mem_t mem = { .tensor_ptrs = ptrs, .num_tensors = 3 };
+    for (int channel = 0; channel < 2; channel++) {
+        for (int i = 0; i < 3; i++) {
+            shapes[4 * i + 1] = shapes[4 * i + 2] = i == channel ? 1 : 4;
+            tensors[i].size_bytes = i == channel ? 4 : 64;
+        }
+        for (int rolled = 0; rolled < 2; rolled++) {
+            memset(&mem.tile, 0, sizeof(mem.tile));
+            mem.tile.active = (uint8_t)rolled;
+            mem.tile.in_h = mem.tile.out_h = 1;
+            mem.tile.in_w = mem.tile.out_w = 4;
+            mem.tile.in_row_start = mem.tile.out_row_start = rolled ? 2 : 0;
+            memset(reference, 99, sizeof(reference));
+            memset(output, 99, sizeof(output));
+            ptrs[2] = reference;
+            TEST_ASSERT(tigris_dispatch_kernel_s8(&plan, &op, 0, &mem, NULL) == 0, "reference runs");
+            ptrs[2] = output;
+            reset_records();
+            TEST_ASSERT(tigris_dispatch_kernel_cmsis_nn(&plan, &op, 0, &mem, NULL) == 0, "adapter runs");
+            const int positions = rolled ? 4 : 16;
+            TEST_ASSERT(call.fn == CALL_MUL && call.calls == positions, "one vendor Mul per position");
+            TEST_ASSERT(call.block_size == 4, "one value per channel");
+            TEST_ASSERT(call.input2_data == (channel == 0 ? a : b),
+                        "the operand read whole is the second");
+            TEST_ASSERT(memcmp(reference, output, sizeof(output)) == 0, "output matches reference");
+        }
+    }
+}
+
 int main(void)
 {
     test_queries_and_prepare();
@@ -989,5 +1047,6 @@ int main(void)
     test_fully_connected_arguments();
     test_pool_arguments();
     test_binary_dispatch();
+    test_channel_mul_dispatch();
     return test_report();
 }

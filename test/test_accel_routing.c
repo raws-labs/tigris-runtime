@@ -1010,28 +1010,31 @@ static void test_binary_routes(void)
         quant[i].scale = 0.125f; quant[i].zero_point = -17; quant[i].num_channels = 1;
     }
     tigris_accel_binary_t params;
-    TEST_ASSERT(tigris_accel_binary_params(&plan, &op, NULL, &params), "same-shape Mul is native");
-    TEST_ASSERT_EQ(params.count, 8, "untiled count");
+    TEST_ASSERT(tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "same-shape Mul is native");
     tensors[1].flags = TIGRIS_TENSOR_CONSTANT;
-    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "constant stays on reference");
+    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "constant stays on reference");
     tensors[1].flags = 0;
     shapes[5] = 1; shapes[6] = 4;
-    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "equal byte counts do not imply equal shapes");
+    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "equal byte counts do not imply equal shapes");
     shapes[5] = 2; shapes[6] = 2;
     tensors[1].size_bytes = 2;
-    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "channel broadcast stays on reference");
+    shapes[5] = 1; shapes[6] = 1;
+    TEST_ASSERT(tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "Mul by one value per channel is native");
+    shapes[6] = 2; shapes[7] = 1;
+    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "other broadcasts stay on reference");
+    shapes[5] = 2; shapes[7] = 2;
     tensors[1].size_bytes = 8;
     quant[1].num_channels = 2;
-    TEST_ASSERT(tigris_accel_binary_params(&plan, &op, NULL, &params),
+    TEST_ASSERT(tigris_accel_binary_params(&plan, &op, 0, NULL, &params),
                 "an input record carrying its producer's channels stays native");
     quant[1].num_channels = 1;
     quant[2].num_channels = 2;
-    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "per-channel output stays on reference");
+    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "per-channel output stays on reference");
     quant[2].num_channels = 1;
     quant[2].scale = 0x1p-21f;
-    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "unsafe left shift stays on reference");
+    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "unsafe left shift stays on reference");
     quant[2].scale = 0x1p27f;
-    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "out-of-range right shift stays on reference");
+    TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "out-of-range right shift stays on reference");
     quant[2].scale = 0.125f;
     const uint8_t kinds[] = {TIGRIS_OP_MUL, TIGRIS_OP_MAXIMUM, TIGRIS_OP_MINIMUM};
     for (unsigned k = 0; k < sizeof(kinds); k++) {
@@ -1043,10 +1046,10 @@ static void test_binary_routes(void)
                        "ESP only has a Mul adapter");
         if (k != 0) {
             quant[1].scale = 0.25f;
-            TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "comparison requires equal scales");
+            TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "comparison requires equal scales");
             quant[1].scale = 0.125f;
             quant[2].zero_point++;
-            TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, NULL, &params), "comparison requires equal zero points");
+            TEST_ASSERT(!tigris_accel_binary_params(&plan, &op, 0, NULL, &params), "comparison requires equal zero points");
             quant[2].zero_point--;
         }
         int8_t a[8] = {-128, -3, 17, 127, 1, 3, -8, 31};
@@ -1056,7 +1059,7 @@ static void test_binary_routes(void)
         tigris_mem_t mem = { .tensor_ptrs = ptrs, .num_tensors = 3 };
         mem.tile.active = 1; mem.tile.in_h = 1; mem.tile.out_h = 1;
         mem.tile.in_w = 2; mem.tile.out_w = 2;
-        TEST_ASSERT(tigris_accel_binary_params(&plan, &op, &mem, &params), "plain height band is native");
+        TEST_ASSERT(tigris_accel_binary_params(&plan, &op, 0, &mem, &params), "plain height band is native");
         TEST_ASSERT_EQ(params.count, 4, "height band count");
         for (int mode = 0; mode < 3; mode++) {
             mem.tile.width_tiled = (uint8_t)(mode == 0);
@@ -1066,8 +1069,9 @@ static void test_binary_routes(void)
             for (int backend = TIGRIS_ACCEL_ESP_NN; backend <= TIGRIS_ACCEL_CMSIS_NN; backend++) {
                 int handled = 0;
                 TEST_ASSERT_EQ(tigris_accel_try_s8_ref((tigris_accel_backend_t)backend,
-                    &plan, &op, 0, &mem, NULL, &handled), 0, "binary fallback executes");
-                TEST_ASSERT_EQ(handled, 1, "width, row and rolled binary tiles stay on reference");
+                    &plan, &op, 0, &mem, NULL, &handled), 0, "binary tile routes");
+                TEST_ASSERT_EQ(handled, k != 0 && backend == TIGRIS_ACCEL_ESP_NN,
+                               "width, row and rolled binary tiles reach the adapter");
             }
         }
     }

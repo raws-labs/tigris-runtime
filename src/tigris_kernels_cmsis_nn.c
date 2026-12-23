@@ -528,26 +528,24 @@ int tigris_cmsis_nn_deinit(tigris_mem_t *mem)
     return 0;
 }
 
-static int adapt_binary(const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
+static int adapt_binary(const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
+                        tigris_mem_t *mem)
 {
-    tigris_accel_binary_t params;
-    if (!tigris_accel_binary_params(plan, op, mem, &params)) return -1;
-    const uint16_t *ins = tigris_op_inputs(plan, op);
-    const int8_t *a = (const int8_t *)tigris_mem_tensor_ptr(mem, ins[0]);
-    const int8_t *b = (const int8_t *)tigris_mem_tensor_ptr(mem, ins[1]);
-    int8_t *y = (int8_t *)tigris_mem_tensor_ptr(mem, tigris_op_outputs(plan, op)[0]);
-    if (!a || !b || !y) return -1;
-    arm_cmsis_nn_status status;
+    tigris_accel_binary_t p;
+    if (!tigris_accel_binary_params(plan, op, op_index, mem, &p)) return -1;
+    arm_cmsis_nn_status status = ARM_CMSIS_NN_SUCCESS;
     if (op->op_type == TIGRIS_OP_MUL) {
-        status = arm_elementwise_mul_s8(a, b, params.input1_offset, params.input2_offset, y,
-                    params.output_offset, params.multiplier, params.shift,
-                    params.activation_min, params.activation_max, params.count);
+        for (int32_t row = 0; row < p.rows && status == ARM_CMSIS_NN_SUCCESS; row++)
+            status = arm_elementwise_mul_s8(p.input1 + row * p.count, p.input2,
+                        p.input1_offset, p.input2_offset, p.output + row * p.count,
+                        p.output_offset, p.multiplier, p.shift,
+                        p.activation_min, p.activation_max, p.count);
     } else {
         cmsis_nn_context ctx = { .buf = NULL, .size = 0 };
-        cmsis_nn_dims dims = { .n = 1, .h = 1, .w = 1, .c = params.count };
+        cmsis_nn_dims dims = { .n = 1, .h = 1, .w = 1, .c = p.count };
         status = op->op_type == TIGRIS_OP_MAXIMUM
-            ? arm_maximum_s8(&ctx, a, &dims, b, &dims, y, &dims)
-            : arm_minimum_s8(&ctx, a, &dims, b, &dims, y, &dims);
+            ? arm_maximum_s8(&ctx, p.input1, &dims, p.input2, &dims, p.output, &dims)
+            : arm_minimum_s8(&ctx, p.input1, &dims, p.input2, &dims, p.output, &dims);
     }
     return status == ARM_CMSIS_NN_SUCCESS ? 0 : -1;
 }
@@ -589,13 +587,13 @@ int tigris_dispatch_kernel_cmsis_nn(
     case TIGRIS_OP_GLOBAL_AVG: return adapt_avg_pool(plan, op, mem);
 #endif
 #if TIGRIS_KERNEL_S8_MUL
-    case TIGRIS_OP_MUL: return adapt_binary(plan, op, mem);
+    case TIGRIS_OP_MUL: return adapt_binary(plan, op, op_index, mem);
 #endif
 #if TIGRIS_KERNEL_S8_MAXIMUM
-    case TIGRIS_OP_MAXIMUM: return adapt_binary(plan, op, mem);
+    case TIGRIS_OP_MAXIMUM: return adapt_binary(plan, op, op_index, mem);
 #endif
 #if TIGRIS_KERNEL_S8_MINIMUM
-    case TIGRIS_OP_MINIMUM: return adapt_binary(plan, op, mem);
+    case TIGRIS_OP_MINIMUM: return adapt_binary(plan, op, op_index, mem);
 #endif
 
     /* Ops without CMSIS-NN equivalent: fall back to reference s8 kernels */

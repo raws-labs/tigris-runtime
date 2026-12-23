@@ -18,19 +18,33 @@ typedef enum {
     TIGRIS_ACCEL_ROUTE_S8_REF,
 } tigris_accel_route_t;
 
+/** What a vendor kernel takes for an int8 Mul, Max or Min. */
 typedef struct {
     int32_t input1_offset;
     int32_t input2_offset;
     int32_t output_offset;
     int32_t multiplier;
     int32_t shift;
-    int32_t count;
     int32_t activation_min;
     int32_t activation_max;
+    const int8_t *input1;
+    const int8_t *input2;
+    int8_t *output;
+    int32_t rows;       /* times input2 is read; 1 unless a Mul repeats it per position */
+    int32_t count;      /* elements of input2 */
 } tigris_accel_binary_t;
 
+/**
+ * Fill `params` for a binary op with a vendor kernel: two int8 tensors of the
+ * output's shape or, for Mul, one of them with one value per channel, which
+ * becomes input2. The data pointers, rows and count describe the call `mem`
+ * holds, tile included, and stay unset when `mem` is NULL.
+ *
+ * @return 1 when the op has the vendor kernel's form, otherwise 0.
+ */
 int tigris_accel_binary_params(const tigris_plan_t *plan, const tigris_op_t *op,
-                               const tigris_mem_t *mem, tigris_accel_binary_t *params);
+                               uint16_t op_index, const tigris_mem_t *mem,
+                               tigris_accel_binary_t *params);
 
 /**
  * Decide whether an op must bypass an accelerated adapter.

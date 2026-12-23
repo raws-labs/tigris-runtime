@@ -3055,8 +3055,8 @@ static void build_compaction_plan(compaction_plan_t *p)
     p->plan.model_outputs = &indices[7];
 }
 
-/* The fast arena holds the stage at fixed offsets; the compaction counted is
- * the slow arena's cleanup after the stage, which moves the output down. */
+/* The fast arena holds the stage at fixed offsets, and the output lies beside
+ * the input in slow memory, so nothing moves in either. */
 static void test_exec_compaction_preserves_data(void)
 {
     printf("  test_exec_compaction_preserves_data...\n");
@@ -3094,11 +3094,11 @@ static void test_exec_compaction_preserves_data(void)
                        &cp.plan, &mem, compaction_kernel, &ctx, &stats,
                        workspace, sizeof(workspace)),
                    TIGRIS_EXEC_OK, "compaction execution");
-    TEST_ASSERT_EQ(stats.compactions, 1, "slow cleanup compacts; placed outputs need no fast retry");
+    TEST_ASSERT_EQ(stats.compactions, 0, "nothing moves in either pool");
     TEST_ASSERT(ctx.preserved, "op 1 reads t1 as op 0 wrote it");
-    TEST_ASSERT(mem.tensor_ptrs[2] != NULL, "output remains live after the slow cleanup");
+    TEST_ASSERT(mem.tensor_ptrs[2] != NULL, "output remains live after the run");
     TEST_ASSERT(((uint8_t *)mem.tensor_ptrs[2])[47] == 0x6b,
-                "output survives slow-arena compaction");
+                "output holds what the kernel wrote");
     TEST_ASSERT_EQ(mem.fast_peak, 96u, "first run fast peak");
     /* Reuse the manager with a smaller arena; peaks must describe this run. */
     memset(slow, 0xa5, sizeof(slow));
@@ -3106,6 +3106,8 @@ static void test_exec_compaction_preserves_data(void)
     mem.fast_size = 64u;
     mem.slow_size = 96u;
     mem.slow_used = 0u;
+    mem.slow_next = 0u;
+    mem.slow_end = 96u;
     TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 0, cp.tensors[0].size_bytes), TIGRIS_MEM_OK,
                    "output-overflow input");
     memset(ptrs[0], 0x11, cp.tensors[0].size_bytes);
@@ -3121,8 +3123,9 @@ static void test_exec_compaction_preserves_data(void)
         TEST_ASSERT_EQ(slow[i], 0xa5, "slow arena canary");
 }
 
-/* tigris_mem_init starts an unaligned slow buffer at its first aligned address; the slow
- * cleanup's compaction keeps that start. */
+/* tigris_mem_init starts an unaligned slow buffer at its first aligned address, and a slow
+ * compaction keeps that start. The input lies between two gaps that only together take what
+ * the stage may place there. */
 static void test_exec_compact_slow_align(void)
 {
     printf("  test_exec_compact_slow_align...\n");
@@ -3131,7 +3134,7 @@ static void test_exec_compact_slow_align(void)
     _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[96];
     _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow_storage[4u + 3u * TIGRIS_TENSOR_ALIGN + 128u];
     uint8_t *slow = slow_storage + 4;
-    const uint32_t slow_size = (uint32_t)(sizeof(slow_storage) - 4u);
+    const uint32_t slow_size = ALIGN_UP(4u) - 4u + 2u * ALIGN_UP(32u) + ALIGN_UP(48u);
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 0, 0, 0)];
@@ -3141,14 +3144,21 @@ static void test_exec_compact_slow_align(void)
     build_compaction_plan(&cp);
     TEST_ASSERT_EQ(tigris_mem_init(&mem, ptrs, 3, fast, sizeof(fast), slow, slow_size),
                    TIGRIS_MEM_OK, "unaligned slow buffer init");
+    /* One at each end of the pool, then the input between them. */
+    TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 2, cp.tensors[2].size_bytes), TIGRIS_MEM_OK, "one end");
+    TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 1, cp.tensors[1].size_bytes), TIGRIS_MEM_OK, "other end");
     TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 0, cp.tensors[0].size_bytes),
                    TIGRIS_MEM_OK, "slow input allocation");
+    ptrs[1] = NULL;
+    ptrs[2] = NULL;
+    mem.slow_used -= ALIGN_UP(32u) + ALIGN_UP(48u);
     memset(ptrs[0], 0x11, cp.tensors[0].size_bytes);
     TEST_ASSERT_EQ(tigris_run_with_workspace_buffer(
                        &cp.plan, &mem, compaction_kernel, &ctx, &stats,
                        workspace, sizeof(workspace)),
                    TIGRIS_EXEC_OK, "run with an unaligned slow buffer");
-    TEST_ASSERT_EQ(stats.compactions, 1, "slow cleanup compacts; placed outputs need no fast retry");
+    TEST_ASSERT_EQ(stats.compactions, 1, "no gap takes the stage's tensors, so the input moves");
+    TEST_ASSERT((uintptr_t)ptrs[2] < (uintptr_t)slow + slow_size, "output inside the pool");
     TEST_ASSERT(ctx.preserved, "op 1 reads t1 as op 0 wrote it");
     for (size_t i = 0; i < 3; i++) {
         uint8_t *q = (uint8_t *)ptrs[i];
@@ -4394,6 +4404,85 @@ static void place_reference(const place_plan_t *fx, const uint8_t (*reads)[3],
     memcpy(output, values[num_ops], fx->tensors[num_ops].size_bytes);
 }
 
+static int increment_kernel(const tigris_plan_t *plan, const tigris_op_t *op,
+                            uint16_t op_idx, tigris_mem_t *mem, void *user_ctx)
+{
+    (void)op_idx;
+    (void)user_ctx;
+    const uint8_t *in = mem->tensor_ptrs[tigris_op_inputs(plan, op)[0]];
+    uint8_t *out = mem->tensor_ptrs[tigris_op_outputs(plan, op)[0]];
+    for (uint32_t i = 0; i < plan->tensors[0].size_bytes; i++)
+        out[i] = (uint8_t)(in[i] + 1u);
+    return 0;
+}
+
+/* A line of stages in a slow arena of two tensors: each output takes the end
+ * its input's input left, so no tensor ever moves. */
+static void test_exec_slow_pool_moves_nothing(void)
+{
+    printf("  test_exec_slow_pool_moves_nothing...\n");
+    enum { STAGES = 6 };
+    static const uint16_t indices[] = {0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5};
+    tigris_file_header_t header;
+    tigris_tensor_t tensors[STAGES + 1];
+    tigris_op_t ops[STAGES];
+    tigris_stage_t stages[STAGES];
+    tigris_plan_t plan;
+    memset(&header, 0, sizeof(header));
+    memset(tensors, 0, sizeof(tensors));
+    memset(ops, 0, sizeof(ops));
+    memset(stages, 0, sizeof(stages));
+    memset(&plan, 0, sizeof(plan));
+    header.num_tensors = STAGES + 1;
+    header.num_ops = STAGES;
+    header.num_stages = STAGES;
+    header.num_model_inputs = 1;
+    header.num_model_outputs = 1;
+    for (uint16_t i = 0; i <= STAGES; i++) {
+        tensors[i].size_bytes = 64;
+        tensors[i].ndim = 1;
+    }
+    for (uint16_t i = 0; i < STAGES; i++) {
+        ops[i].num_inputs = 1;
+        ops[i].num_outputs = 1;
+        ops[i].inputs_off = i;
+        ops[i].outputs_off = (uint16_t)(i + 1u);
+        stages[i].ops_off = (uint16_t)(STAGES + 1u + i);
+        stages[i].ops_count = 1;
+        stages[i].inputs_off = i;
+        stages[i].inputs_count = 1;
+        stages[i].outputs_off = (uint16_t)(i + 1u);
+        stages[i].outputs_count = 1;
+        stages[i].tile_plan_idx = TIGRIS_NO_TILE_PLAN;
+        stages[i].chain_id = TIGRIS_NO_CHAIN;
+    }
+    plan.header = &header;
+    plan.tensors = tensors;
+    plan.ops = ops;
+    plan.stages = stages;
+    plan.index_pool = indices;
+    plan.model_inputs = &indices[0];
+    plan.model_outputs = &indices[STAGES];
+
+    void *ptrs[STAGES + 1];
+    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
+    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[128];
+    uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(STAGES + 1, 1, 1, 0, 0, 0)];
+    tigris_mem_t mem;
+    tigris_exec_stats_t stats;
+    TEST_ASSERT_EQ(tigris_mem_init(&mem, ptrs, STAGES + 1, fast, sizeof(fast), slow, sizeof(slow)),
+                   TIGRIS_MEM_OK, "memory");
+    TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 0, 64), TIGRIS_MEM_OK, "input");
+    memset(ptrs[0], 0x10, 64);
+    TEST_ASSERT_EQ(tigris_run_with_workspace_buffer(&plan, &mem, increment_kernel, NULL, &stats,
+                                                    workspace, sizeof(workspace)),
+                   TIGRIS_EXEC_OK, "a slow arena of two tensors is enough");
+    TEST_ASSERT_EQ(stats.compactions, 0u, "no slow tensor moves");
+    TEST_ASSERT_EQ(stats.slow_peak, 128u, "the peak is what the tensors hold");
+    TEST_ASSERT(ptrs[STAGES] != NULL && ((uint8_t *)ptrs[STAGES])[63] == 0x10 + STAGES,
+                "every stage read what the one before wrote");
+}
+
 /* Each op's input and output are live together and make the 256 B peak, as in
  * a depthwise-separable chain; the arena has room for more, the stage gets 256 B. */
 static void test_exec_placement_tight_pair(void)
@@ -4427,7 +4516,7 @@ static void test_exec_placement_tight_pair(void)
                                                     workspace, sizeof(workspace)),
                    TIGRIS_EXEC_OK, "tight pair: copy path runs");
     TEST_ASSERT_EQ(ctx.moved, 0, "tight pair: no tensor moves within the stage");
-    TEST_ASSERT_EQ(stats.compactions, 1u, "tight pair: only the slow cleanup compacts");
+    TEST_ASSERT_EQ(stats.compactions, 0u, "tight pair: nothing moves in slow memory");
     TEST_ASSERT_EQ(stats.slow_overflow_count, 0u, "tight pair: nothing overflows to slow");
     TEST_ASSERT(mem.fast_peak <= 256u, "tight pair: copy path within the stage peak");
     TEST_ASSERT(memcmp(ptrs[5], expected, sizeof(expected)) == 0,
@@ -4651,6 +4740,7 @@ int main(void)
     test_exec_chained_convtranspose_fails_closed();
     test_exec_compaction_preserves_data();
     test_exec_compact_slow_align();
+    test_exec_slow_pool_moves_nothing();
     test_exec_reshape_alias();
     test_exec_reshape_group_lifetime();
     test_exec_dispatch_counts_aligned_tensors();

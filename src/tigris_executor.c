@@ -366,6 +366,24 @@ static TIGRIS_NOINLINE int traced_kernel(tigris_kernel_fn kernel,
 
 /* Memory compaction */
 
+/* The live tensor at the lowest address in [*cursor, end), which it moves to
+ * that address, or UINT16_MAX. Searching on each call is O(n^2) in the tensors
+ * of a pool, but needs no index array on the stack. */
+static uint16_t next_live(const tigris_mem_t *mem, uintptr_t *cursor, uintptr_t end)
+{
+    uintptr_t next = end;
+    uint16_t tidx = UINT16_MAX;
+    for (uint16_t i = 0; i < mem->num_tensors; i++) {
+        uintptr_t p = (uintptr_t)mem->tensor_ptrs[i];
+        if (p >= *cursor && p < next) {
+            next = p;
+            tidx = i;
+        }
+    }
+    *cursor = next;
+    return tidx;
+}
+
 /**
  * Compact the fast or the slow pool: move alive tensors, in address order,
  * to offset `first` and up, reclaim space from dead ones, and return the new
@@ -379,24 +397,10 @@ static uint32_t compact_pool(
     uintptr_t end = (uintptr_t)(base + size);
     uint32_t wp = first;
 
-    /* Select the next live allocation by address on each pass.  This is O(n^2)
-     * in the configured tensor limit, but compaction is an exceptional OOM
-     * recovery path and no longer needs a max-tensor index array on the stack. */
-    while (cursor < end) {
-        uintptr_t next = end;
-        uint16_t tidx = UINT16_MAX;
-        for (uint16_t i = 0; i < mem->num_tensors; i++) {
-            uintptr_t p = (uintptr_t)mem->tensor_ptrs[i];
-            if (p >= cursor && p < next && p < end) {
-                next = p;
-                tidx = i;
-            }
-        }
-        if (tidx == UINT16_MAX)
-            break;
-
+    for (uint16_t tidx = next_live(mem, &cursor, end); tidx != UINT16_MAX;
+         tidx = next_live(mem, &cursor, end)) {
         uint32_t sz = TILE_ALIGN_UP(plan->tensors[tidx].size_bytes);
-        uint8_t *src = (uint8_t *)next;
+        uint8_t *src = (uint8_t *)cursor;
         uint8_t *dst = base + wp;
         if (dst != src) {
             /* Tensors only move down, so dst lies below src. */
@@ -417,7 +421,7 @@ static uint32_t compact_pool(
                 mem->tensor_ptrs[i] = dst;
         }
         wp += sz;
-        cursor = next + sz;
+        cursor += sz;
     }
     return wp;
 }
@@ -429,19 +433,66 @@ static void compact_fast(tigris_mem_t *mem, const tigris_plan_t *plan)
         mem, plan, mem->fast_base, mem->fast_reserved, mem->fast_size);
 }
 
-/**
- * Compact the slow pool from its first aligned offset, where tigris_mem_init
- * starts it, so slow tensors keep TIGRIS_TENSOR_ALIGN for an unaligned
- * buffer.  Tensors must be processed in address order so memmove never
- * reads from already-overwritten memory.
- */
-static void compact_slow(tigris_mem_t *mem, const tigris_plan_t *plan)
+/* The slow pool's first aligned offset, where tigris_mem_init starts it. */
+static uint32_t slow_start(const tigris_mem_t *mem)
 {
     const uint32_t mask = TIGRIS_TENSOR_ALIGN - 1u;
-    const uint32_t first =
-        (uint32_t)((TIGRIS_TENSOR_ALIGN - ((uintptr_t)mem->slow_base & mask)) & mask);
-    if (mem->stats) mem->stats->compactions++;
-    mem->slow_used = compact_pool(mem, plan, mem->slow_base, first, mem->slow_size);
+    return (uint32_t)((TIGRIS_TENSOR_ALIGN - ((uintptr_t)mem->slow_base & mask)) & mask);
+}
+
+/* Open the largest free gap of the slow pool to the next allocations. Runs
+ * between stages, while every slow tensor has its address in tensor_ptrs. */
+static void open_slow_gap(tigris_mem_t *mem, const tigris_plan_t *plan)
+{
+    const uintptr_t base = (uintptr_t)mem->slow_base;
+    const uintptr_t end = base + mem->slow_size;
+    uint32_t live = slow_start(mem);
+    uintptr_t at = base + live, next = at;
+    mem->slow_next = 0u;
+    mem->slow_end = 0u;
+    for (uint16_t tidx = next_live(mem, &next, end);; tidx = next_live(mem, &next, end)) {
+        if (next > at && next - at > mem->slow_end - mem->slow_next) {
+            mem->slow_next = (uint32_t)(at - base);
+            mem->slow_end = (uint32_t)(next - base);
+        }
+        if (tidx == UINT16_MAX)
+            break;
+        uint32_t sz = TILE_ALIGN_UP(plan->tensors[tidx].size_bytes);
+        live += sz;
+        next += sz;
+        at = next;
+    }
+    mem->slow_used = live;
+}
+
+/* Whether the free slow bytes lie in more places than the open gap. */
+static int slow_is_split(const tigris_mem_t *mem)
+{
+    return mem->slow_used < mem->slow_size &&
+        mem->slow_end - mem->slow_next < mem->slow_size - mem->slow_used;
+}
+
+/* Open a slow gap of `need` bytes, moving tensors only where none is that large. */
+static TIGRIS_NOINLINE void make_slow_room(tigris_mem_t *mem, const tigris_plan_t *plan, uint32_t need)
+{
+    open_slow_gap(mem, plan);
+    if (slow_is_split(mem) && mem->slow_end - mem->slow_next < need) {
+        if (mem->stats) mem->stats->compactions++;
+        mem->slow_next = compact_pool(mem, plan, mem->slow_base, slow_start(mem), mem->slow_size);
+        mem->slow_end = mem->slow_size;
+    }
+}
+
+/* The slow bytes that placing those of `tensors` without a buffer takes. */
+static uint32_t unplaced_bytes(const tigris_mem_t *mem, const tigris_plan_t *plan,
+                               const uint16_t *tensors, uint16_t count)
+{
+    uint64_t total = 0u;
+    for (uint16_t i = 0; i < count; i++) {
+        if (tensors[i] < mem->num_tensors && mem->tensor_ptrs[tensors[i]] == NULL)
+            total += TILE_ALIGN_UP((uint64_t)plan->tensors[tensors[i]].size_bytes);
+    }
+    return total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
 }
 
 /* Helpers */
@@ -1092,7 +1143,7 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
         uint16_t tidx = sout[i];
         uintptr_t ptr = (uintptr_t)mem->tensor_ptrs[tidx];
         uintptr_t slow = (uintptr_t)mem->slow_base;
-        if (ptr && ptr >= slow && ptr - slow < mem->slow_used)
+        if (ptr && ptr >= slow && ptr - slow < mem->slow_size)
             continue;
         tigris_mem_error_t merr = tigris_mem_spill(
             mem, tidx, plan->tensors[tidx].size_bytes);
@@ -2727,6 +2778,8 @@ static tigris_exec_error_t copy_into_graph(const tigris_plan_t *plan, tigris_mem
                                            uint16_t g, const uint16_t *src)
 {
     const tigris_subgraph_t *graph = &plan->subgraphs[g];
+    make_slow_room(mem, plan, unplaced_bytes(mem, plan, &plan->index_pool[graph->inputs_off],
+                                             graph->inputs_count));
     for (uint16_t i = 0; i < graph->inputs_count; i++) {
         const uint16_t dst = plan->index_pool[graph->inputs_off + i];
         if (!mem->tensor_ptrs[src[i]] ||
@@ -2749,6 +2802,8 @@ static tigris_exec_error_t copy_out_of_graph(const tigris_plan_t *plan, tigris_m
                                              uint16_t g, const uint16_t *dst)
 {
     const tigris_subgraph_t *graph = &plan->subgraphs[g];
+    if (dst != NULL)
+        make_slow_room(mem, plan, unplaced_bytes(mem, plan, dst, graph->outputs_count));
     for (uint16_t i = 0; dst != NULL && i < graph->outputs_count; i++) {
         const uint16_t src = plan->index_pool[graph->outputs_off + i];
         if (!mem->tensor_ptrs[src] ||
@@ -2766,7 +2821,7 @@ static tigris_exec_error_t copy_out_of_graph(const tigris_plan_t *plan, tigris_m
         mem->tensor_ptrs[plan->index_pool[graph->inputs_off + i]] = NULL;
     for (uint16_t i = 0; i < graph->outputs_count; i++)
         mem->tensor_ptrs[plan->index_pool[graph->outputs_off + i]] = NULL;
-    compact_slow(mem, plan);
+    open_slow_gap(mem, plan);
     return TIGRIS_EXEC_OK;
 }
 
@@ -2788,6 +2843,7 @@ static TIGRIS_NOINLINE tigris_exec_error_t start_control(
     }
     /* Each loop variable starts from the next input, or from its constant. */
     uint8_t next = 0u;
+    make_slow_room(mem, plan, unplaced_bytes(mem, plan, outs, op->num_outputs));
     for (uint8_t i = 0; i < op->num_outputs; i++) {
         const void *initial = tigris_op_constant(plan, op_index, i);
         if (initial == NULL && next < op->num_inputs) {
@@ -2909,13 +2965,13 @@ static TIGRIS_NOINLINE tigris_exec_error_t unwind_control(
     return TIGRIS_EXEC_OK;
 }
 
-/* Release the slow tensors a stage in [first, s] read last, then compact. A
+/* Release the slow tensors a stage in [first, s] read last. A
  * graph frees only its own tensors: those last read in its own stage range. */
 static TIGRIS_NOINLINE void free_dead_tensors(const tigris_plan_t *plan, tigris_mem_t *mem,
                                               const uint16_t *last_consumer,
                                               uint16_t first, uint16_t s)
 {
-    int need_compact = 0;
+    int freed = 0;
     for (uint16_t t = 0; t < plan->header->num_tensors; t++) {
         if (last_consumer[t] >= first && last_consumer[t] <= s &&
             last_consumer[t] != UINT16_MAX) {
@@ -2923,12 +2979,41 @@ static TIGRIS_NOINLINE void free_dead_tensors(const tigris_plan_t *plan, tigris_
             uintptr_t slow = (uintptr_t)mem->slow_base;
             if (p && p >= slow && p - slow < mem->slow_size) {
                 mem->tensor_ptrs[t] = NULL;
-                need_compact = 1;
+                freed = 1;
             }
         }
     }
-    if (need_compact)
-        compact_slow(mem, plan);
+    if (freed)
+        open_slow_gap(mem, plan);
+}
+
+/* The most slow memory a stage outside a chain takes while it runs. */
+static TIGRIS_NOINLINE uint32_t stage_slow_bytes(
+    const tigris_plan_t *plan, const tigris_stage_t *stage, const tigris_mem_t *mem,
+    tigris_band_kind_t arm, const uint16_t *last_consumer, uint16_t s, int outputs_in_fast)
+{
+    if (arm == TIGRIS_BAND_KIND_NONE) {
+        /* Whether operator outputs may overflow from fast memory. */
+        const uint16_t *ops = tigris_stage_ops(plan, stage);
+        int spills = plan->header->version < TIGRIS_SCHEMA_VERSION_SCHEDULED_PEAK ||
+            stage->peak_bytes == 0u || stage->peak_bytes > mem->fast_size - mem->fast_reserved;
+        for (uint16_t i = 0; i < stage->ops_count && !spills; i++)
+            spills = is_pure_reinterpretation(plan, &plan->ops[ops[i]]);
+        if (spills) {
+            uint64_t total = 0u;
+            for (uint16_t i = 0; i < stage->ops_count; i++) {
+                const tigris_op_t *op = &plan->ops[ops[i]];
+                total += unplaced_bytes(mem, plan, tigris_op_outputs(plan, op), op->num_outputs);
+            }
+            return total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
+        }
+        if (outputs_in_fast)
+            return 0u;
+    } else if ((arm == TIGRIS_BAND_KIND_ROWS || arm == TIGRIS_BAND_KIND_RESHAPE) &&
+               row_band_output_may_alias_input(plan, stage, last_consumer, s)) {
+        return 0u;
+    }
+    return unplaced_bytes(mem, plan, tigris_stage_outputs(plan, stage), stage->outputs_count);
 }
 
 static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_tiled_reshape(
@@ -4186,7 +4271,11 @@ tigris_exec_error_t tigris_run_with_state(
         /* A chain runs from its head; any other stage on the path its band
          * kind, its record and the arena decide. */
         if (stage->chain_len >= 2 && stage->chain_id == s) {
-            /* First stage of a chain - execute entire chain */
+            /* First stage of a chain - execute entire chain, which stores the last one's outputs */
+            const tigris_stage_t *last = &plan->stages[s + stage->chain_len - 1u];
+            if (slow_is_split(mem))
+                make_slow_room(mem, plan, unplaced_bytes(mem, plan, tigris_stage_outputs(plan, last),
+                                                         last->outputs_count));
             tigris_exec_error_t err = exec_chain_tiled(
                 run_plan, s, stage->chain_len, mem, kernel, user_ctx,
                 workspace, stats);
@@ -4233,6 +4322,9 @@ tigris_exec_error_t tigris_run_with_state(
             result = prepare_stage_weights(plan, s, mem, weight_gap, &stage_plan, &run_plan, stats);
             if (result != TIGRIS_EXEC_OK)
                 goto restore_fast_arena;
+            if (slow_is_split(mem))
+                make_slow_room(mem, plan, stage_slow_bytes(plan, stage, mem, route.arm,
+                                                           last_consumer, s, io_in_fast));
             switch (route.arm) {
             case TIGRIS_BAND_KIND_RESHAPE:
                 result = exec_stage_tiled_reshape(run_plan, stage, mem, last_consumer, s, stats);
@@ -4283,7 +4375,7 @@ tigris_exec_error_t tigris_run_with_state(
             }
         }
 
-        /* Free dead tensors from slow and compact */
+        /* Free dead tensors from slow */
         free_dead_tensors(plan, mem, last_consumer, flow[1], s);
 
         /* Release stage/chain-local fast allocations before the next group,

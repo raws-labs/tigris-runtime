@@ -450,6 +450,7 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
             esp_nn_avg_pool_s8_ansi
             esp_nn_fully_connected_per_ch_s8_ansi
             esp_nn_fully_connected_s8_ansi
+            esp_nn_mul_broadcast_channel_s8_ansi
             esp_nn_mul_elementwise_s8_ansi
             tigris_accel_try_s8_ref
             tigris_dispatch_kernel_s8)

@@ -3405,8 +3405,33 @@ int tigris_accel_channel_quant(
     return 1;
 }
 
+static int is_accel_binary(const tigris_op_t *op)
+{
+    return op->op_type == TIGRIS_OP_MUL || op->op_type == TIGRIS_OP_MAXIMUM ||
+           op->op_type == TIGRIS_OP_MINIMUM;
+}
+
+/* Whether t holds one value per channel of y, more than one. */
+static int is_channel_operand(const tigris_plan_t *plan, const tigris_tensor_t *t,
+                              const tigris_tensor_t *y)
+{
+    const int32_t *shape = tigris_tensor_shape(plan, t);
+    int32_t leading = 1;
+    for (uint8_t i = 0; i + 1u < t->ndim; i++)
+        leading *= shape[i] == 1 ? 1 : 0;
+    return t->ndim >= 2u && t->ndim == y->ndim && leading == 1 && shape[t->ndim - 1u] > 1 &&
+           shape[t->ndim - 1u] == tigris_tensor_shape(plan, y)[t->ndim - 1u];
+}
+
+static int is_same_shape(const tigris_plan_t *plan, const tigris_tensor_t *t, const tigris_tensor_t *y)
+{
+    return t->ndim == y->ndim && t->size_bytes == y->size_bytes &&
+           memcmp(tigris_tensor_shape(plan, t), tigris_tensor_shape(plan, y), t->ndim * sizeof(int32_t)) == 0;
+}
+
 int tigris_accel_binary_params(const tigris_plan_t *plan, const tigris_op_t *op,
-                               const tigris_mem_t *mem, tigris_accel_binary_t *params)
+                               uint16_t op_index, const tigris_mem_t *mem,
+                               tigris_accel_binary_t *params)
 {
     if (!plan || !op || !params || op->num_inputs != 2 || op->num_outputs != 1 ||
         op->weight_idx != TIGRIS_NO_WEIGHT || op->bias_idx != TIGRIS_NO_WEIGHT)
@@ -3415,43 +3440,50 @@ int tigris_accel_binary_params(const tigris_plan_t *plan, const tigris_op_t *op,
     const tigris_tensor_t *a = &plan->tensors[ins[0]];
     const tigris_tensor_t *b = &plan->tensors[ins[1]];
     const tigris_tensor_t *y = &plan->tensors[tigris_op_outputs(plan, op)[0]];
-    if (a->dtype != 3 || b->dtype != 3 || y->dtype != 3 ||
-        a->ndim != b->ndim || a->ndim != y->ndim || a->size_bytes > INT32_MAX ||
-        a->size_bytes != b->size_bytes || a->size_bytes != y->size_bytes ||
+    if (a->dtype != 3 || b->dtype != 3 || y->dtype != 3 || y->size_bytes > INT32_MAX ||
         ((a->flags | b->flags) & TIGRIS_TENSOR_CONSTANT) != 0)
         return 0;
-    const int32_t *as = tigris_tensor_shape(plan, a);
-    const int32_t *bs = tigris_tensor_shape(plan, b);
-    const int32_t *ys = tigris_tensor_shape(plan, y);
-    for (uint8_t i = 0; i < a->ndim; i++)
-        if (as[i] != bs[i] || as[i] != ys[i]) return 0;
-    const tigris_quant_param_t *aq = tigris_tensor_quant(plan, a);
-    const tigris_quant_param_t *bq = tigris_tensor_quant(plan, b);
-    const tigris_quant_param_t *yq = tigris_tensor_quant(plan, y);
-    if (!aq || !bq || !yq || yq->num_channels != 1)
+    const int mul = op->op_type == TIGRIS_OP_MUL;
+    const int same_a = is_same_shape(plan, a, y), same_b = is_same_shape(plan, b, y);
+    const uint8_t first = same_a ? 0u : 1u;     /* the operand passed as input1 */
+    if (!(same_a && same_b) &&
+        !(mul && ((same_a && is_channel_operand(plan, b, y)) || (same_b && is_channel_operand(plan, a, y)))))
         return 0;
-    if (op->op_type == TIGRIS_OP_MUL) {
-        double scale = (double)aq->scale * (double)bq->scale / (double)yq->scale;
+    const tigris_quant_param_t *qp[2] = {tigris_tensor_quant(plan, a), tigris_tensor_quant(plan, b)};
+    const tigris_quant_param_t *yq = tigris_tensor_quant(plan, y);
+    if (!qp[0] || !qp[1] || !yq || yq->num_channels != 1)
+        return 0;
+    memset(params, 0, sizeof(*params));
+    if (mul) {
+        double scale = (double)qp[0]->scale * (double)qp[1]->scale / (double)yq->scale;
         if (!isfinite(scale) || scale <= 0.0) return 0;
         int shift;
         compute_quant_mult(scale, &params->multiplier, &shift);
         if (shift < -31 || shift > 15) return 0;
         params->shift = shift;
     } else if (op->op_type == TIGRIS_OP_MAXIMUM || op->op_type == TIGRIS_OP_MINIMUM) {
-        if (aq->scale != bq->scale || aq->scale != yq->scale ||
-            aq->zero_point != bq->zero_point || aq->zero_point != yq->zero_point)
+        if (qp[0]->scale != qp[1]->scale || qp[0]->scale != yq->scale ||
+            qp[0]->zero_point != qp[1]->zero_point || qp[0]->zero_point != yq->zero_point)
             return 0;
-        params->multiplier = 0;
-        params->shift = 0;
     } else {
         return 0;
     }
-    params->input1_offset = -aq->zero_point;
-    params->input2_offset = -bq->zero_point;
+    params->input1_offset = -qp[first]->zero_point;
+    params->input2_offset = -qp[1u - first]->zero_point;
     params->output_offset = yq->zero_point;
     params->activation_min = op->fused_act == TIGRIS_ACT_NONE ? -128 : op->act_min;
     params->activation_max = op->fused_act == TIGRIS_ACT_NONE ? 127 : op->act_max;
-    params->count = (int32_t)(mem ? tigris_tile_numel(plan, ins[0], mem) : a->size_bytes);
+    if (mem != NULL) {
+        tigris_binary_operands_t operands;
+        uint32_t n;
+        if (!binary_s8_begin(plan, op, op_index, mem, &operands, &params->output, &n))
+            return 0;
+        params->input1 = (const int8_t *)operands.data[first];
+        params->input2 = (const int8_t *)operands.data[1u - first];
+        const uint32_t period = operands.period[1u - first];
+        params->count = (int32_t)(period ? period : n);
+        params->rows = (int32_t)(period ? n / period : 1u);
+    }
     return 1;
 }
 
@@ -3514,11 +3546,10 @@ tigris_accel_route_t tigris_accel_pre_route(
           tigris_tensor_shape(plan, &plan->tensors[tigris_op_inputs(plan, op)[0]])[0] != 1)))
         return TIGRIS_ACCEL_ROUTE_S8_REF;
 
-    if (op && (op->op_type == TIGRIS_OP_MUL || op->op_type == TIGRIS_OP_MAXIMUM ||
-               op->op_type == TIGRIS_OP_MINIMUM)) {
+    if (op && is_accel_binary(op)) {
         tigris_accel_binary_t params;
         if ((backend == TIGRIS_ACCEL_ESP_NN && op->op_type != TIGRIS_OP_MUL) ||
-            !tigris_accel_binary_params(plan, op, NULL, &params))
+            !tigris_accel_binary_params(plan, op, op_index, NULL, &params))
             return TIGRIS_ACCEL_ROUTE_S8_REF;
     }
 
@@ -3582,16 +3613,18 @@ int tigris_accel_try_s8_ref(
          * and says so in mem->tile.out_h rather than in the tensor shape. The
          * vendor FullyConnected kernels take their row count from the output
          * tensor, so they would read and write the whole matrix into a
-         * band-sized allocation. The s8 reference kernel honors the band. */
-        reference = 1;
+         * band-sized allocation. The s8 reference kernel honors the band, and
+         * so does tigris_accel_binary_params. */
+        reference = !is_accel_binary(op);
         break;
     case TIGRIS_ACCEL_TILE_2D:
     case TIGRIS_ACCEL_TILE_ROLLED:
         /* The Conv/Depthwise adapters take the packed-width tile (in_w, out_w,
          * pad_left; the right pad is implicit) and fold the line-buffer roll
          * (out_row_start, in_row_start) into their data pointers, see
-         * tigris_accel_tile_view. Every other adapter ignores both. */
-        reference = !is_conv_or_depthwise(op);
+         * tigris_accel_tile_view, and the binary adapters do the same in
+         * tigris_accel_binary_params. Every other adapter ignores both. */
+        reference = !is_conv_or_depthwise(op) && !is_accel_binary(op);
         break;
     case TIGRIS_ACCEL_TILE_NONE:
     case TIGRIS_ACCEL_TILE_HEIGHT:

@@ -713,18 +713,21 @@ static int adapt_avg_pool(
     return 0;
 }
 
-static int adapt_mul(const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
+static int adapt_mul(const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
+                     tigris_mem_t *mem)
 {
-    tigris_accel_binary_t params;
-    if (!tigris_accel_binary_params(plan, op, mem, &params)) return -99;
-    const uint16_t *ins = tigris_op_inputs(plan, op);
-    const int8_t *a = (const int8_t *)tigris_mem_tensor_ptr(mem, ins[0]);
-    const int8_t *b = (const int8_t *)tigris_mem_tensor_ptr(mem, ins[1]);
-    int8_t *y = (int8_t *)tigris_mem_tensor_ptr(mem, tigris_op_outputs(plan, op)[0]);
-    if (!a || !b || !y) return -1;
-    esp_nn_mul_elementwise_s8(a, b, params.input1_offset, params.input2_offset, y,
-                              params.output_offset, params.multiplier, params.shift,
-                              params.activation_min, params.activation_max, params.count);
+    tigris_accel_binary_t p;
+    if (!tigris_accel_binary_params(plan, op, op_index, mem, &p)) return -99;
+    /* The vector loops store 8 bytes at once and check only their inputs. */
+    if (((uintptr_t)(const void *)p.output & 7u) != 0u) return -99;
+    if (p.rows > 1)
+        esp_nn_mul_broadcast_channel_s8(p.input1, p.input2, p.input1_offset, p.input2_offset,
+                                        p.output, p.output_offset, p.multiplier, p.shift,
+                                        p.activation_min, p.activation_max, p.rows, p.count);
+    else
+        esp_nn_mul_elementwise_s8(p.input1, p.input2, p.input1_offset, p.input2_offset, p.output,
+                                  p.output_offset, p.multiplier, p.shift,
+                                  p.activation_min, p.activation_max, p.count);
     return 0;
 }
 
@@ -778,7 +781,7 @@ int tigris_dispatch_kernel_esp_nn(
     case TIGRIS_OP_AVG_POOL: rc = adapt_avg_pool(plan, op, mem); break;
 #endif
 #if TIGRIS_KERNEL_S8_MUL
-    case TIGRIS_OP_MUL: rc = adapt_mul(plan, op, mem); break;
+    case TIGRIS_OP_MUL: rc = adapt_mul(plan, op, op_index, mem); break;
 #endif
     default:
         rc = -99; break;

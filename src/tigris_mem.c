@@ -87,6 +87,8 @@ tigris_mem_error_t tigris_mem_init(
     mem->fast_reserved = fast_adj;
     mem->fast_peak     = fast_adj;
     mem->slow_used     = slow_adj;
+    mem->slow_next     = slow_adj;
+    mem->slow_end      = slow_size;
     mem->slow_peak     = slow_adj;
     mem->stats         = NULL;
 #ifdef TIGRIS_TRACE
@@ -101,34 +103,44 @@ tigris_mem_error_t tigris_mem_init(
     return TIGRIS_MEM_OK;
 }
 
-static tigris_mem_error_t alloc_bump(
+/* Place a tensor in [*first, *end) of an arena: at the start, or at the end where `from_end`. */
+static tigris_mem_error_t alloc_in(
     tigris_mem_t *mem, uint16_t tensor_idx, uint32_t size_bytes,
-    uint8_t *base, uint32_t *used, uint32_t capacity)
+    uint8_t *base, uint32_t *first, uint32_t *end, int from_end)
 {
-    if (!mem || !mem->tensor_ptrs || !used)
+    if (!mem->tensor_ptrs)
         return TIGRIS_MEM_ERR_NULL;
     /* An absent slow buffer has no capacity. */
     if (!base)
-        return capacity == 0u ? TIGRIS_MEM_ERR_OOM : TIGRIS_MEM_ERR_NULL;
+        return *end == 0u ? TIGRIS_MEM_ERR_OOM : TIGRIS_MEM_ERR_NULL;
     if (tensor_idx >= mem->num_tensors) return TIGRIS_MEM_ERR_BAD_INDEX;
 
     uint32_t aligned;
     if (!align_up_u32(size_bytes, &aligned))
         return TIGRIS_MEM_ERR_OOM;
-    if (*used > capacity || aligned > capacity - *used)
+    if (*first > *end || aligned > *end - *first)
         return TIGRIS_MEM_ERR_OOM;
 
-    mem->tensor_ptrs[tensor_idx] = base + *used;
-    *used += aligned;
-    if (used == &mem->fast_used)
+    uint32_t at = *first;
+    if (from_end) {
+        /* *first is aligned, so whole steps from it are. */
+        at += (*end - *first - aligned) & ~(TIGRIS_TENSOR_ALIGN - 1u);
+        *end = at;
+    } else {
+        *first += aligned;
+    }
+    mem->tensor_ptrs[tensor_idx] = base + at;
+    int fast = first == &mem->fast_used;
+    if (fast)
         tigris_mem_note_fast_peak(mem);
     else {
+        mem->slow_used += aligned;
         if (mem->slow_used > mem->slow_peak)
             mem->slow_peak = mem->slow_used;
     }
     TIGRIS_TRACE_EMIT(mem, TIGRIS_TRACE_ALLOC,
-        used == &mem->fast_used ? TIGRIS_TRACE_POOL_FAST : TIGRIS_TRACE_POOL_SLOW,
-        tensor_idx, TIGRIS_TRACE_NONE_U16, *used - aligned, 0u, aligned,
+        fast ? TIGRIS_TRACE_POOL_FAST : TIGRIS_TRACE_POOL_SLOW,
+        tensor_idx, TIGRIS_TRACE_NONE_U16, at, 0u, aligned,
         -1, -1, -1, -1);
     return TIGRIS_MEM_OK;
 }
@@ -137,16 +149,17 @@ tigris_mem_error_t tigris_mem_alloc_fast(
     tigris_mem_t *mem, uint16_t tensor_idx, uint32_t size_bytes)
 {
     if (!mem) return TIGRIS_MEM_ERR_NULL;
-    return alloc_bump(mem, tensor_idx, size_bytes,
-                      mem->fast_base, &mem->fast_used, mem->fast_size);
+    uint32_t end = mem->fast_size;
+    return alloc_in(mem, tensor_idx, size_bytes, mem->fast_base, &mem->fast_used, &end, 0);
 }
 
 tigris_mem_error_t tigris_mem_alloc_slow(
     tigris_mem_t *mem, uint16_t tensor_idx, uint32_t size_bytes)
 {
     if (!mem) return TIGRIS_MEM_ERR_NULL;
-    return alloc_bump(mem, tensor_idx, size_bytes,
-                      mem->slow_base, &mem->slow_used, mem->slow_size);
+    /* Above other tensors, the end of the pool leaves the free bytes in one piece. */
+    return alloc_in(mem, tensor_idx, size_bytes, mem->slow_base, &mem->slow_next, &mem->slow_end,
+                    mem->slow_end == mem->slow_size && mem->slow_next > 0u);
 }
 
 tigris_mem_error_t tigris_mem_load(

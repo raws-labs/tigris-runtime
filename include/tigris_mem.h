@@ -139,7 +139,9 @@ typedef struct {
     uint32_t     fast_peak;         /* observed high-water mark for fast_used */
     uint8_t     *slow_base;         /* slow buffer */
     uint32_t     slow_size;         /* capacity in bytes */
-    uint32_t     slow_used;         /* bump offset */
+    uint32_t     slow_used;         /* bytes its tensors hold */
+    uint32_t     slow_next;         /* offset of the next allocation */
+    uint32_t     slow_end;          /* end of the free gap slow_next lies in */
     uint32_t     slow_peak;         /* observed high-water mark for slow_used */
     struct tigris_exec_stats *stats; /* active run only; NULL outside execution */
 #ifdef TIGRIS_TRACE
@@ -204,7 +206,7 @@ tigris_mem_error_t tigris_mem_init(
     void *slow_buf, uint32_t slow_size);
 
 /**
- * Bump-allocate in the slow buffer, set tensor_ptrs[tensor_idx].
+ * Allocate in the slow buffer's open gap, set tensor_ptrs[tensor_idx].
  *
  * @param mem         Memory manager.
  * @param tensor_idx  Tensor index to allocate for.

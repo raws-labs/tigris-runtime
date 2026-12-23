@@ -1950,6 +1950,62 @@ static void test_binary_s8_constant_operand(void)
                 "an int8 constant without the attribute is refused");
 }
 
+/* A constant operand over more than 256 elements reads a table. Every code of
+ * the other operand gives what a call on 256 elements computes, for the
+ * constant on either side and with a fused activation. */
+static void test_binary_s8_constant_table(void)
+{
+    printf("  test_binary_s8_constant_table...\n");
+    const uint8_t kinds[] = {TIGRIS_OP_ADD, TIGRIS_OP_SUB, TIGRIS_OP_MUL};
+    int8_t x[768];
+    for (int i = 0; i < 768; i++)
+        x[i] = (int8_t)(i * 7);
+    for (unsigned k = 0; k < sizeof(kinds); k++)
+        for (uint8_t position = 0; position < 2u; position++) {
+            int8_t small[256];
+            for (int large = 0; large < 2; large++) {
+                const int n = large ? 768 : 256;
+                plan_reset();
+                tigris_plan_t plan;
+                uint16_t qx = add_quant_param(0.05f, -9, 1, NULL, NULL);
+                uint16_t qc = add_quant_param(0.02f, 14, 1, NULL, NULL);
+                uint16_t qy = add_quant_param(0.07f, 21, 1, NULL, NULL);
+                int32_t shape[] = {1, 1, 1, n};
+                uint16_t t_x = add_tensor(&plan, "x", shape, 4, 3, (uint32_t)n, qx);
+                uint16_t t_y = add_tensor(&plan, "y", shape, 4, 3, (uint32_t)n, qy);
+                const int8_t value = 93;
+                uint16_t ins[] = {t_x}, outs[] = {t_y};
+                one_op_s8(&plan, kinds[k], ins, 1, outs, 1, add_weight(&value, 1, "c"));
+                test_ops[0].fused_act = TIGRIS_ACT_RELU;
+                test_ops[0].act_min = -40;
+                test_ops[0].act_max = 70;
+                build_plan(&plan);
+                const uint8_t payload[4] = {position, 0, (uint8_t)qc, 0};
+                const tigris_op_attribute_t attr = {0, TIGRIS_OP_ATTR_CONSTANT_OPERAND,
+                                                    (uint8_t)TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN, 0};
+                plan.op_attributes = &attr;
+                plan.op_attribute_data = payload;
+                plan.num_op_attributes = 1;
+
+                void *ptrs[MAX_TENSORS]; uint8_t fast[2048], slow[16]; tigris_mem_t mem;
+                tigris_mem_init(&mem, ptrs, test_header.num_tensors, fast, sizeof(fast), slow, sizeof(slow));
+                tigris_mem_alloc_fast(&mem, t_x, (uint32_t)n); memcpy(ptrs[t_x], x, (size_t)n);
+                tigris_mem_alloc_fast(&mem, t_y, (uint32_t)n);
+                TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL), 0,
+                               "constant operand runs");
+                const int8_t *y = (const int8_t *)ptrs[t_y];
+                int changes = 0;
+                for (int i = 1; i < 256; i++)
+                    changes += y[i] != y[0];
+                TEST_ASSERT(changes > 0, "the output depends on the input");
+                if (!large)
+                    memcpy(small, y, sizeof(small));
+                for (int i = 0; i < n; i++)
+                    TEST_ASSERT_EQ(y[i], small[i % 256], "table value equals the computed value");
+            }
+        }
+}
+
 /* Both operands broadcast: [1,2,1,2] + [1,1,3,2] -> [1,2,3,2]. The first
  * varies along height and channels, the second along width and channels. */
 static void test_binary_s8_both_broadcast(void)
@@ -2506,6 +2562,7 @@ int main(void)
     test_depthwise_multiplier_s8();
     test_pad_s8();
     test_binary_s8_constant_operand();
+    test_binary_s8_constant_table();
     test_binary_s8_both_broadcast();
     test_binary_s8_constant_shape();
     test_unsupported_op_s8();

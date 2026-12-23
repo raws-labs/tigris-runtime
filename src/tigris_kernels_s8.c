@@ -329,6 +329,36 @@ static inline int32_t binary_s8_at(const tigris_binary_operands_t *operands, uin
     return (int32_t)((const int8_t *)operands->data[k])[index];
 }
 
+/* y[i] = f(params, a, b) over the operands' codes at element i. */
+static inline void binary_s8_map(const tigris_binary_operands_t *operands, int8_t *y, uint32_t n,
+                                 int8_t (*f)(const void *, int32_t, int32_t), const void *params)
+{
+    const int8_t *a = (const int8_t *)operands->data[0];
+    const int8_t *b = (const int8_t *)operands->data[1];
+    const uint32_t pa = operands->period[0], pb = operands->period[1];
+    if (operands->general[0] || operands->general[1]) {
+        for (uint32_t i = 0; i < n; i++)
+            y[i] = f(params, binary_s8_at(operands, 0u, i), binary_s8_at(operands, 1u, i));
+    } else if (n > 256u && pa + pb == 1u) {
+        /* One operand is a single value: a table over the other one's codes. */
+        int8_t table[256];
+        const int8_t *x = pa ? b : a;
+        const int32_t value = pa ? a[0] : b[0];
+        for (int32_t code = -128; code < 128; code++)
+            table[(uint8_t)code] = pa ? f(params, value, code) : f(params, code, value);
+        for (uint32_t i = 0; i < n; i++)
+            y[i] = table[(uint8_t)x[i]];
+    } else {
+        /* A dense operand has period 0, which its index never reaches. */
+        uint32_t ia = 0u, ib = 0u;
+        for (uint32_t i = 0; i < n; i++) {
+            y[i] = f(params, a[ia], b[ib]);
+            ia = ia + 1u == pa ? 0u : ia + 1u;
+            ib = ib + 1u == pb ? 0u : ib + 1u;
+        }
+    }
+}
+
 static TIGRIS_KERNEL_NOINLINE int kern_comparison_s8(
     const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index, tigris_mem_t *mem)
 {
@@ -786,6 +816,26 @@ static TIGRIS_KERNEL_NOINLINE int kern_relu6_s8(
     return 0;
 }
 
+/* TFLite's left shift by 20 of an Add operand. */
+#define ADD_S8_SCALE ((int32_t)1 << 20)
+
+typedef struct {
+    int32_t za, zb, zy;
+    int32_t a_mult, a_shift, b_mult, b_shift, y_mult, y_shift;
+    int8_t low, high;
+    int subtract;
+} addsub_s8_t;
+
+static inline int8_t addsub_s8(const void *params, int32_t a, int32_t b)
+{
+    const addsub_s8_t *p = params;
+    int32_t scaled = multiply_by_quantized_multiplier((a - p->za) * ADD_S8_SCALE, p->a_mult, p->a_shift);
+    int32_t scaled_b = multiply_by_quantized_multiplier((b - p->zb) * ADD_S8_SCALE, p->b_mult, p->b_shift);
+    scaled += p->subtract ? -scaled_b : scaled_b;
+    return clamp_act(multiply_by_quantized_multiplier(scaled, p->y_mult, p->y_shift) + p->zy,
+                     p->low, p->high);
+}
+
 /* Add and Sub differ only in the sign of the second scaled term; everything
  * around it, including the requantization, is identical. */
 static TIGRIS_KERNEL_NOINLINE int kern_addsub_s8(
@@ -816,7 +866,6 @@ static TIGRIS_KERNEL_NOINLINE int kern_addsub_s8(
      * scale. All integer gemmlowp - bit-exact with tflite/CMSIS-NN. The old float
      * (sa/sy)*(a-za)+... drifted ~1 LSB/op, accumulating to tens of LSB across a
      * residual network like MobileNetV2. */
-    const int LEFT_SHIFT = 20;
     int32_t a_mult, b_mult, y_mult;
     int a_shift, b_shift, y_shift;
     uint8_t requant_len = 0u;
@@ -837,26 +886,18 @@ static TIGRIS_KERNEL_NOINLINE int kern_addsub_s8(
         compute_quant_mult((double)sa / twice_max, &a_mult, &a_shift);
         compute_quant_mult((double)sb / twice_max, &b_mult, &b_shift);
         compute_quant_mult(
-            twice_max / (((double)(1 << LEFT_SHIFT)) * (double)sy),
+            twice_max / ((double)ADD_S8_SCALE * (double)sy),
             &y_mult, &y_shift);
     }
 
-    for (uint32_t i = 0; i < n; i++) {
-        int32_t av = (binary_s8_at(&operands, 0u, i) - za) *
-                     (1 << LEFT_SHIFT);
-        int32_t bv = (binary_s8_at(&operands, 1u, i) - zb) *
-                     (1 << LEFT_SHIFT);
-        int32_t scaled_b = multiply_by_quantized_multiplier(bv, b_mult, b_shift);
-        int32_t scaled = multiply_by_quantized_multiplier(av, a_mult, a_shift)
-                       + (subtract ? -scaled_b : scaled_b);
-        int32_t q = multiply_by_quantized_multiplier(scaled, y_mult, y_shift) + zy;
-        /* A fused activation is a clamp on the requantized result: the compiler
-         * derives the bounds from the output scale and zero point. Older plans
-         * carry no bounds for this op, so fall back to the plain int8 range. */
-        Y[i] = (op->fused_act == TIGRIS_ACT_NONE)
-             ? clamp_s8(q)
-             : clamp_act(q, op->act_min, op->act_max);
-    }
+    /* A fused activation is a clamp on the requantized result: the compiler
+     * derives the bounds from the output scale and zero point. Older plans
+     * carry no bounds for this op, so fall back to the plain int8 range. */
+    const int fused = op->fused_act != TIGRIS_ACT_NONE;
+    const addsub_s8_t params = {
+        za, zb, zy, a_mult, a_shift, b_mult, b_shift, y_mult, y_shift,
+        fused ? op->act_min : INT8_MIN, fused ? op->act_max : INT8_MAX, subtract };
+    binary_s8_map(&operands, Y, n, addsub_s8, &params);
     return 0;
 }
 
@@ -2440,6 +2481,18 @@ static TIGRIS_KERNEL_NOINLINE int kern_softmax_s8(
     return 0;
 }
 
+typedef struct {
+    int32_t za, zb, zy, mult, shift;
+    int8_t low, high;
+} mul_s8_t;
+
+static inline int8_t mul_s8(const void *params, int32_t a, int32_t b)
+{
+    const mul_s8_t *p = params;
+    return clamp_act(multiply_by_quantized_multiplier((a - p->za) * (b - p->zb), p->mult, p->shift) + p->zy,
+                     p->low, p->high);
+}
+
 static TIGRIS_KERNEL_NOINLINE int kern_mul_s8(
     const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
     tigris_mem_t *mem)
@@ -2469,14 +2522,10 @@ static TIGRIS_KERNEL_NOINLINE int kern_mul_s8(
     int y_shift;
     compute_quant_mult((double)sa * (double)sb / (double)sy, &y_mult, &y_shift);
 
-    for (uint32_t i = 0; i < n; i++) {
-        int32_t product = (binary_s8_at(&operands, 0u, i) - za) *
-                          (binary_s8_at(&operands, 1u, i) - zb);
-        int32_t q = multiply_by_quantized_multiplier(product, y_mult, y_shift) + zy;
-        Y[i] = (op->fused_act == TIGRIS_ACT_NONE)
-             ? clamp_s8(q)
-             : clamp_act(q, op->act_min, op->act_max);
-    }
+    const int fused = op->fused_act != TIGRIS_ACT_NONE;
+    const mul_s8_t params = { za, zb, zy, y_mult, y_shift,
+                              fused ? op->act_min : INT8_MIN, fused ? op->act_max : INT8_MAX };
+    binary_s8_map(&operands, Y, n, mul_s8, &params);
     return 0;
 }
 

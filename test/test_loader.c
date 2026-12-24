@@ -1393,6 +1393,7 @@ static void test_band_input_extents(void)
         {EXTENT_HW, 8, 2, 0, 0, TIGRIS_ERR_TILE_BAND, "a tile op on a narrower stage input is refused"},
         {EXTENT_HW, 8, 4, 0, 0, TIGRIS_OK, "a tile op on a stage input of the band's extents reads the band"},
         {EXTENT_CHAIN, 8, 1, 0, 0, TIGRIS_ERR_CHAIN_BAND, "a chained op on a narrower stage input is refused"},
+        {EXTENT_CHAIN, 6, 4, 0, 0, TIGRIS_ERR_CHAIN_BAND, "a chained op on a shorter stage input is refused"},
         {EXTENT_CHAIN, 8, 4, 0, 0, TIGRIS_OK, "a chained op on a stage input of the band's extents reads the band"},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

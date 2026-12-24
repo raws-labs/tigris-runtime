@@ -3132,9 +3132,13 @@ static TIGRIS_NOINLINE tigris_exec_error_t chain_setup(
 
         /* Get full tensor dimensions (NHWC) */
         const uint16_t *sin  = tigris_stage_inputs(plan, stages[c]);
-        const uint16_t *sout = tigris_stage_outputs(plan, stages[c]);
+        /* The tiles cover the last op's rows: a stage output written ahead of
+         * a spatial op can have more. */
+        const tigris_op_t *last_op =
+            &plan->ops[tigris_stage_ops(plan, stages[c])[stages[c]->ops_count - 1u]];
         const int32_t *ish = tigris_tensor_shape(plan, &plan->tensors[sin[0]]);
-        const int32_t *osh = tigris_tensor_shape(plan, &plan->tensors[sout[0]]);
+        const int32_t *osh = tigris_tensor_shape(
+            plan, &plan->tensors[tigris_op_outputs(plan, last_op)[0]]);
         info[c].full_in_h  = ish[1];
         info[c].full_in_w  = ish[2];
         info[c].full_out_h = osh[1];

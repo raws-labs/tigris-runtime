@@ -1112,6 +1112,13 @@ int tigris_stage_reads_its_band(const tigris_plan_t *plan, const tigris_stage_t 
     if (stage->ops_count == 1u && stage->chain_len == 0u &&
         tigris_op_independent_band(plan, &plan->ops[sops[0]], sops[0], 0))
         return holder == TIGRIS_BAND_HELD_BY_STRIPE;
+    /* A chain loads one range of rows of every input. */
+    const uint16_t *sin = tigris_stage_inputs(plan, stage);
+    for (uint16_t i = 1; holder == TIGRIS_BAND_HELD_BY_CHAIN && i < stage->inputs_count; i++) {
+        if (tigris_tensor_shape(plan, &plan->tensors[sin[i]])[1] !=
+            tigris_tensor_shape(plan, &plan->tensors[sin[0]])[1])
+            return 0;
+    }
     /* A tensor with the extents of the band at the current op. */
     uint16_t extents = tigris_stage_band_input(plan, stage, holder);
     for (uint16_t j = 0; j < stage->ops_count; j++) {

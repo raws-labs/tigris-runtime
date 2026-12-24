@@ -95,14 +95,19 @@ int tigris_accel_esp_pad_workspace_fits(
  *
  * For an op in a tiled stage or chain this is the tile's input rect; edge
  * tiles of a symmetric op are asymmetric, so the asymmetric-pad workspace is
- * sized for this rect plus the op's pads. Otherwise it is the full tensor.
+ * sized for this rect plus the op's pads. A padded op of any other stage runs
+ * in bands of rows where it writes over its input in a fast arena of fast_size
+ * bytes, and the rect is that of the tallest band. Otherwise it is the full
+ * tensor.
  *
- * @return 1 for an op in a tiled stage or chain, also when its rect clamps to
- *         the full tensor, and 0 otherwise (*tile_h, *tile_w hold the full dims).
+ * @return 1 for an op in a tiled stage or chain or one that may run in bands,
+ *         also when its rect clamps to the full tensor, and 0 otherwise
+ *         (*tile_h, *tile_w hold the full dims).
  */
 int tigris_accel_esp_conv_tile_input_dims(
     const tigris_plan_t *plan,
     uint16_t             op_index,
+    uint32_t             fast_size,
     int32_t              input_h,
     int32_t              input_w,
     int32_t              stride_h,

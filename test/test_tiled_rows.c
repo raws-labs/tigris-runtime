@@ -513,6 +513,10 @@ static void test_a_band_never_writes_over_a_model_input(void)
         }
     }
     TEST_ASSERT(1, "the model input survives the run");
+
+    fx.header.flags = TIGRIS_FLAG_OVERWRITE_INPUTS;
+    TEST_ASSERT_EQ(run_alias_case(&fx, 1792u, input, out), TIGRIS_EXEC_ERR_MEM,
+                   "schema 9 has no such flag");
 }
 
 /* One rank-2 binary operator against a constant held as its weight: dense

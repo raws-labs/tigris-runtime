@@ -239,16 +239,16 @@ int tigris_esp_nn_prepare(
             }
 
             /* Tile-aware pad-bounce sizing: an edge tile is asymmetric even when
-             * the full op is symmetric, so size the bounce for the tile's input
-             * rect, including a rect that spans the whole input. Dilated convs
-             * are already routed to s8_ref above, so the effective kernel
-             * equals the kernel here. */
+             * the full op is symmetric, so size the bounce and the scratch for
+             * the tile's input rect, including one that spans the whole input.
+             * Dilated convs are already routed to s8_ref above, so the effective
+             * kernel equals the kernel here. */
             {
                 int SH = op->spatial.stride_h ? op->spatial.stride_h : 1;
                 int SW = op->spatial.stride_w ? op->spatial.stride_w : 1;
                 int32_t tIH, tIW;
                 if (tigris_accel_esp_conv_tile_input_dims(
-                        plan, i, IH, IW, SH, SW, KH, KW, &tIH, &tIW)) {
+                        plan, i, mem->fast_size, IH, IW, SH, SW, KH, KW, &tIH, &tIW)) {
                     uint32_t req;
                     if (!tigris_accel_esp_pad_workspace_fits(
                             tIH, tIW, IC, (uint16_t)pt, (uint16_t)pb,
@@ -256,6 +256,13 @@ int tigris_esp_nn_prepare(
                         req > (uint32_t)(INT_MAX - 15))
                         return -1;
                     max_pad = MAX(max_pad, (int)req);
+                    data_dims_t ti = { .width = tIW + pl + pr, .height = tIH + pt + pb,
+                                       .channels = IC, .extra = 1 };
+                    data_dims_t to = { .width = OW, .height = OH, .channels = OC, .extra = 1 };
+                    data_dims_t tf;
+                    conv_params_t tc;
+                    esp_conv_setup(op, &ti, 0, 0, &tc, &tf);
+                    max_scratch = MAX(max_scratch, esp_nn_get_conv_scratch_size(&ti, &tf, &to, &tc));
                 }
             }
 

@@ -217,6 +217,9 @@ static inline uint32_t tigris_dtype_size(uint8_t dtype)
  * ExecuTorch's Cortex-M quantize do, instead of dividing by the scale. The
  * rounding still follows TIGRIS_FLAG_QUANTIZE_TIES_EVEN. */
 #define TIGRIS_FLAG_QUANTIZE_RECIPROCAL 0x00000004u
+/* A stage may write its output over inputs nothing reads again, model inputs
+ * included: the caller places every model input again before each run. */
+#define TIGRIS_FLAG_OVERWRITE_INPUTS 0x00000008u
 
 /* Fused activation types */
 #define TIGRIS_ACT_NONE   0

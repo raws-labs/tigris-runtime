@@ -3123,6 +3123,83 @@ static void test_exec_compaction_preserves_data(void)
         TEST_ASSERT_EQ(slow[i], 0xa5, "slow arena canary");
 }
 
+/* The last stage of a chain stores the output of a padded pool and that of the
+ * unpadded pool behind it, which is two rows shorter. The tiles cover the
+ * shorter one. */
+static void test_exec_chain_stores_an_output_ahead_of_a_window(void)
+{
+    printf("  test_exec_chain_stores_an_output_ahead_of_a_window...\n");
+    enum { LONG = 16 * 8, SHORT = 14 * 6 };
+    static const int32_t shapes[] = {1, 16, 8, 1, 1, 14, 6, 1};
+    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
+    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[4096];
+    static uint8_t workspace[8192];
+    float outputs[2][LONG + SHORT];
+    for (int32_t tile_h = 0; tile_h <= 14; tile_h++) {
+        tigris_file_header_t header;
+        tigris_tensor_t tensors[4];
+        tigris_op_t ops[3];
+        tigris_stage_t stages[3];
+        uint16_t pool[PLAN_FIXTURE_POOL(3) + 4u];
+        uint16_t *more = &pool[PLAN_FIXTURE_POOL(3)];
+        tigris_plan_t plan;
+        tigris_mem_t mem;
+        tigris_exec_stats_t stats;
+        void *ptrs[4];
+
+        plan_fixture_chain(&plan, &header, tensors, ops, stages, pool, shapes, 3, 0);
+        header.version = TIGRIS_SCHEMA_VERSION;
+        header.num_model_outputs = 2;
+        more[0] = 1; more[1] = 2; more[2] = 2; more[3] = 3;
+        plan.model_outputs = &more[2];
+        for (uint16_t i = 0; i < 4u; i++) {
+            tensors[i].dtype = 1;
+            tensors[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
+            tensors[i].ndim = 4;
+            tensors[i].shape_off = i < 3u ? 0u : 4u;
+            tensors[i].size_bytes = 4u * (i < 3u ? LONG : SHORT);
+        }
+        for (uint16_t i = 0; i < 3u; i++) {
+            const uint8_t pad = i == 1u;
+            ops[i].op_type = i == 0u ? TIGRIS_OP_RELU : TIGRIS_OP_MAX_POOL;
+            ops[i].stage = i;
+            ops[i].weight_idx = TIGRIS_NO_WEIGHT;
+            ops[i].bias_idx = TIGRIS_NO_WEIGHT;
+            if (i > 0u)
+                ops[i].spatial = (tigris_spatial_attrs_t){
+                    .kernel_h = 3, .kernel_w = 3, .stride_h = 1, .stride_w = 1, .pad_top = pad,
+                    .pad_bottom = pad, .pad_left = pad, .pad_right = pad, .dilation_h = 1,
+                    .dilation_w = 1, .group = 1};
+        }
+        if (tile_h > 0) {
+            header.num_stages = 2;
+            ops[2].stage = 1;
+            stages[1].ops_off = PLAN_FIXTURE_POOL(3);
+            stages[1].ops_count = 2;
+            stages[1].outputs_off = PLAN_FIXTURE_POOL(3) + 2u;
+            stages[1].outputs_count = 2;
+            for (uint16_t i = 0; i < 2u; i++) {
+                stages[i].chain_id = 0;
+                stages[i].chain_len = 2;
+            }
+            stages[0].chain_tile_h = (uint16_t)tile_h;
+        }
+        TEST_ASSERT_EQ(tigris_mem_init(&mem, ptrs, 4, fast, sizeof(fast), slow, sizeof(slow)),
+                       TIGRIS_MEM_OK, "arenas");
+        TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 0, tensors[0].size_bytes), TIGRIS_MEM_OK, "input");
+        for (int32_t i = 0; i < LONG; i++)
+            ((float *)ptrs[0])[i] = (float)((i * 37) % 101) - 50.0f;
+        TEST_ASSERT_EQ(tigris_run_with_workspace_buffer(&plan, &mem, tigris_dispatch_kernel, NULL,
+                                                        &stats, workspace, sizeof(workspace)),
+                       TIGRIS_EXEC_OK, "the chain runs");
+        float *out = outputs[tile_h > 0];
+        memcpy(out, ptrs[2], 4u * LONG);
+        memcpy(out + LONG, ptrs[3], 4u * SHORT);
+        TEST_ASSERT(tile_h == 0 || memcmp(outputs[0], outputs[1], sizeof(outputs[0])) == 0,
+                    "both outputs match the stages run whole");
+    }
+}
+
 /* tigris_mem_init starts an unaligned slow buffer at its first aligned address, and a slow
  * compaction keeps that start. The input lies between two gaps that only together take what
  * the stage may place there. */
@@ -4740,6 +4817,7 @@ int main(void)
     test_exec_chained_convtranspose_fails_closed();
     test_exec_compaction_preserves_data();
     test_exec_compact_slow_align();
+    test_exec_chain_stores_an_output_ahead_of_a_window();
     test_exec_slow_pool_moves_nothing();
     test_exec_reshape_alias();
     test_exec_reshape_group_lifetime();

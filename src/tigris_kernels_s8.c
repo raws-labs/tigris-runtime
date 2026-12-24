@@ -3205,9 +3205,28 @@ int tigris_accel_esp_pad_workspace_fits(
     return needed <= workspace_bytes;
 }
 
+/* The most rows an op of a stage that runs whole writes in one band when its
+ * output goes over its input: those that fit beside the input. 0 where the
+ * plan or the op's pads rule such a band out. */
+static int32_t overwriting_band_rows(const tigris_plan_t *plan, const tigris_op_t *op, uint32_t fast_size)
+{
+    if (plan->header->version < TIGRIS_SCHEMA_VERSION_V12 ||
+        (plan->header->flags & TIGRIS_FLAG_OVERWRITE_INPUTS) == 0u ||
+        (op->spatial.pad_top == 0u && op->spatial.pad_bottom == 0u))
+        return 0;
+    const uint32_t held = plan->tensors[tigris_op_inputs(plan, op)[0]].size_bytes;
+    const tigris_tensor_t *out = &plan->tensors[tigris_op_outputs(plan, op)[0]];
+    const int32_t rows = tigris_tensor_shape(plan, out)[1];
+    if (rows <= 1)
+        return 0;
+    const uint32_t fit = fast_size > held ? (fast_size - held) / (out->size_bytes / (uint32_t)rows) : 0u;
+    return fit < 1u ? 1 : fit < (uint32_t)rows ? (int32_t)fit : rows;
+}
+
 int tigris_accel_esp_conv_tile_input_dims(
     const tigris_plan_t *plan,
     uint16_t             op_index,
+    uint32_t             fast_size,
     int32_t              input_h,
     int32_t              input_w,
     int32_t              stride_h,
@@ -3260,11 +3279,15 @@ int tigris_accel_esp_conv_tile_input_dims(
             }
         } else {
             tigris_tile_plan_v10_t tp = tigris_stage_tiles(plan, st);
-            if (!tp.tileable)
-                return 0;           /* untiled stage: keep full dims */
-            th = (int32_t)(tp.output_band_extent ? tp.output_band_extent : tp.input_band_extent);
-            if (tp.axis == TIGRIS_TILE_AXIS_HW)   /* 2D: width also tiled */
-                tw = (int32_t)tp.output_width_extent;
+            if (tp.tileable) {
+                th = (int32_t)(tp.output_band_extent ? tp.output_band_extent : tp.input_band_extent);
+                if (tp.axis == TIGRIS_TILE_AXIS_HW)   /* 2D: width also tiled */
+                    tw = (int32_t)tp.output_width_extent;
+            } else {
+                th = overwriting_band_rows(plan, &plan->ops[op_index], fast_size);
+                if (th == 0)
+                    return 0;       /* one call: keep full dims */
+            }
         }
         if (th <= 0)
             th = input_h;

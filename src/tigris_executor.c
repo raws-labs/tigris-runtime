@@ -495,6 +495,223 @@ static uint32_t unplaced_bytes(const tigris_mem_t *mem, const tigris_plan_t *pla
     return total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
 }
 
+/* Whether stages may write over inputs nothing reads again. A subgraph can run
+ * more than once, so a plan with control flow keeps every tensor apart. */
+static int overwrites_inputs(const tigris_plan_t *plan)
+{
+    return plan->header->version >= TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE &&
+        (plan->header->flags & TIGRIS_FLAG_OVERWRITE_INPUTS) != 0u &&
+        plan->num_subgraphs == 0u;
+}
+
+static int in_slow_pool(const tigris_mem_t *mem, const void *ptr)
+{
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t slow = (uintptr_t)mem->slow_base;
+    return p != 0u && p >= slow && p - slow < mem->slow_size;
+}
+
+/* One arena: its tensors lie at offsets from `first` up to `size`. */
+typedef struct {
+    uint8_t *base;
+    uint32_t first;
+    uint32_t size;
+} arena_t;
+
+/* Move a tensor to offset `to` of its arena, with the tensors that share its buffer. */
+static void move_tensor(tigris_mem_t *mem, const arena_t *arena, uint16_t tidx,
+                        uint32_t to, uint32_t size)
+{
+    uint8_t *dst = arena->base + to;
+    const uint8_t *src = (const uint8_t *)mem->tensor_ptrs[tidx];
+    memmove(dst, src, size);
+    TIGRIS_TRACE_EMIT(mem, TIGRIS_TRACE_MOVE,
+        arena->base == mem->fast_base ? TIGRIS_TRACE_POOL_FAST : TIGRIS_TRACE_POOL_SLOW,
+        tidx, TIGRIS_TRACE_NONE_U16, to,
+        TIGRIS_TRACE_OFFSET(src, arena->base), size, -1, -1, -1, -1);
+    for (uint16_t i = 0; i < mem->num_tensors; i++) {
+        if (mem->tensor_ptrs[i] == src)
+            mem->tensor_ptrs[i] = dst;
+    }
+}
+
+/* Move the tensors above offset `floor` to the end of the arena and return the
+ * offset of the lowest, or the end of the arena where there is none. */
+static uint32_t compact_up(tigris_mem_t *mem, const tigris_plan_t *plan,
+                           const arena_t *arena, uint32_t floor)
+{
+    const uintptr_t base = (uintptr_t)arena->base;
+    uint32_t to = arena->first + ((arena->size - arena->first) & ~(TIGRIS_TENSOR_ALIGN - 1u));
+    uintptr_t below = base + arena->size;
+    for (;;) {
+        uint16_t tidx = UINT16_MAX;
+        uintptr_t src = base + floor;
+        for (uint16_t i = 0; i < mem->num_tensors; i++) {
+            uintptr_t p = (uintptr_t)mem->tensor_ptrs[i];
+            if (p > src && p < below) {
+                src = p;
+                tidx = i;
+            }
+        }
+        if (tidx == UINT16_MAX)
+            return to;
+        uint32_t size = TILE_ALIGN_UP(plan->tensors[tidx].size_bytes);
+        to -= size;
+        below = src;
+        if (base + to != src) {
+            move_tensor(mem, arena, tidx, to, size);
+        }
+    }
+}
+
+/* Bytes a pair takes when input x starts `lead` bytes above output y. */
+static uint64_t overwrite_pair(uint32_t size_x, uint32_t size_y, uint64_t lead)
+{
+    uint64_t pair = lead + size_x;
+    return pair < size_y ? size_y : pair;
+}
+
+/* Place tensor y so that input x starts at least `lead` bytes above it, and
+ * leave `rest` bytes free behind the two, up to *high; *next is where they
+ * start. x keeps its bytes and moves only where the free room around it is too
+ * small. */
+static TIGRIS_NOINLINE tigris_mem_error_t place_over_input(
+    tigris_mem_t *mem, const tigris_plan_t *plan, const arena_t *arena, uint16_t x, uint16_t y,
+    uint32_t lead, uint32_t rest, uint32_t *next, uint32_t *high)
+{
+    const uint32_t size_x = TILE_ALIGN_UP(plan->tensors[x].size_bytes);
+    const uint32_t size_y = TILE_ALIGN_UP(plan->tensors[y].size_bytes);
+    const uint64_t pair = overwrite_pair(size_x, size_y, lead);
+    const uintptr_t base = (uintptr_t)arena->base;
+    uint32_t at = (uint32_t)((uintptr_t)mem->tensor_ptrs[x] - base);
+    uint32_t low = arena->first;
+    uint32_t top = arena->size;
+
+    for (uint16_t i = 0; i < mem->num_tensors; i++) {
+        uintptr_t ptr = (uintptr_t)mem->tensor_ptrs[i];
+        if (ptr < base + arena->first || ptr >= base + arena->size)
+            continue;
+        uint32_t p = (uint32_t)(ptr - base);
+        if (p < at) {
+            uint32_t end = p + TILE_ALIGN_UP(plan->tensors[i].size_bytes);
+            low = end > low ? end : low;
+        } else if (p > at && p < top) {
+            top = p;
+        }
+    }
+    if (pair + rest > top - low) {
+        if (mem->stats) mem->stats->compactions++;
+        low = compact_pool(mem, plan, arena->base, arena->first, at);
+        top = compact_up(mem, plan, arena, at);
+        if (top < low || pair + rest > top - low)
+            return TIGRIS_MEM_ERR_OOM;
+    }
+
+    uint64_t held = (uint64_t)(at - low) + size_x;
+    if (at - low < lead || (held > pair && held + rest > top - low)) {
+        move_tensor(mem, arena, x, low + lead, size_x);
+        held = pair;
+    }
+    if (held < pair)
+        held = pair;
+    mem->tensor_ptrs[y] = arena->base + low;
+    TIGRIS_TRACE_EMIT(mem, TIGRIS_TRACE_ALLOC,
+        arena->base == mem->fast_base ? TIGRIS_TRACE_POOL_FAST : TIGRIS_TRACE_POOL_SLOW,
+        y, TIGRIS_TRACE_NONE_U16, low, 0u, size_y, -1, -1, -1, -1);
+    *next = low + (uint32_t)held;
+    *high = top;
+    return TIGRIS_MEM_OK;
+}
+
+/* Bytes input x has to start above output y so that no band writes input rows
+ * a later band reads. Once output rows [0, r) are written, the next band reads
+ * from input row max(0, r * stride - pad), so the lead is the largest
+ * r * row_y - max(0, r * stride - pad) * row_x over 0 < r < rows. That is
+ * linear on both sides of r = pad / stride, so three rows decide it. */
+static uint64_t overwrite_lead(uint32_t row_x, uint32_t row_y, int32_t rows,
+                               int32_t stride, int32_t pad)
+{
+    const int32_t knee = pad / stride;
+    const int32_t at[3] = { knee, knee + 1, rows - 1 };
+    int64_t lead = 0;
+    for (unsigned i = 0; i < 3u; i++) {
+        int32_t r = at[i] < rows ? at[i] : rows - 1;
+        int64_t read = (int64_t)r * stride - pad;
+        int64_t bytes = (int64_t)r * row_y - (read > 0 ? read : 0) * (int64_t)row_x;
+        if (bytes > lead)
+            lead = bytes;
+    }
+    return (uint64_t)lead;
+}
+
+/* Place the outputs of a unit that runs in bands of rows, from stage `first`
+ * to `last`: in slow memory, the output of the last operator over the largest
+ * input that ends with the first stage where the plan allows it. The unit
+ * reads input rows from r * stride - pad on for its output rows from r on;
+ * stride 0 states no such rule. */
+static TIGRIS_NOINLINE tigris_mem_error_t place_band_outputs(
+    const tigris_plan_t *plan, tigris_mem_t *mem, const uint16_t *last_consumer,
+    const tigris_stage_t *first, const tigris_stage_t *last,
+    int32_t in_rows, int32_t stride, int32_t pad)
+{
+    const uint16_t *sin = tigris_stage_inputs(plan, first);
+    const uint16_t *sout = tigris_stage_outputs(plan, last);
+    const tigris_op_t *end = &plan->ops[tigris_stage_ops(plan, last)[last->ops_count - 1u]];
+    const uint16_t y = tigris_op_outputs(plan, end)[0];
+    const tigris_tensor_t *out = &plan->tensors[y];
+    const int32_t *shape_y = tigris_tensor_shape(plan, out);
+    uint16_t x = UINT16_MAX;
+    uint32_t need = unplaced_bytes(mem, plan, sout, last->outputs_count);
+
+    int listed = 0;
+    for (uint16_t i = 0; i < last->outputs_count; i++)
+        listed |= sout[i] == y;
+    if (overwrites_inputs(plan) && listed && stride > 0 && mem->tensor_ptrs[y] == NULL &&
+        out->ndim >= 3u && shape_y[0] == 1 && shape_y[1] > 0) {
+        for (uint16_t i = 0; i < first->inputs_count; i++) {
+            const tigris_tensor_t *in = &plan->tensors[sin[i]];
+            const int32_t *shape = tigris_tensor_shape(plan, in);
+            if (last_consumer[sin[i]] == (uint16_t)(first - plan->stages) &&
+                in_slow_pool(mem, mem->tensor_ptrs[sin[i]]) &&
+                in->ndim >= 3u && shape[0] == 1 && shape[1] == in_rows && in_rows > 0 &&
+                (x == UINT16_MAX || in->size_bytes > plan->tensors[x].size_bytes))
+                x = sin[i];
+        }
+    }
+    if (x != UINT16_MAX) {
+        uint64_t lead = overwrite_lead(plan->tensors[x].size_bytes / (uint32_t)in_rows,
+                                       out->size_bytes / (uint32_t)shape_y[1],
+                                       shape_y[1], stride, pad);
+        uint32_t size_y = TILE_ALIGN_UP(out->size_bytes);
+        lead = TILE_ALIGN_UP(lead);
+        /* A lead as long as the output keeps the two apart. */
+        if (lead < size_y) {
+            const arena_t slow = {mem->slow_base, slow_start(mem), mem->slow_size};
+            const uint32_t size_x = TILE_ALIGN_UP(plan->tensors[x].size_bytes);
+            tigris_mem_error_t merr = place_over_input(
+                mem, plan, &slow, x, y, (uint32_t)lead, need - size_y,
+                &mem->slow_next, &mem->slow_end);
+            if (merr != TIGRIS_MEM_OK)
+                return merr;
+            mem->slow_used += (uint32_t)overwrite_pair(size_x, size_y, lead) - size_x;
+            if (mem->slow_used > mem->slow_peak)
+                mem->slow_peak = mem->slow_used;
+            need = 0u;
+        }
+    }
+    if (need != 0u && slow_is_split(mem))
+        make_slow_room(mem, plan, need);
+    for (uint16_t i = 0; i < last->outputs_count; i++) {
+        if (x != UINT16_MAX && sout[i] == y && mem->tensor_ptrs[y] != NULL)
+            continue;
+        tigris_mem_error_t merr = tigris_mem_alloc_slow(
+            mem, sout[i], plan->tensors[sout[i]].size_bytes);
+        if (merr != TIGRIS_MEM_OK)
+            return merr;
+    }
+    return TIGRIS_MEM_OK;
+}
+
 /* Helpers */
 
 /* Rows of a tiled tensor: axis 1 of the stored NHWC/NLC shape. */
@@ -947,6 +1164,190 @@ static tigris_mem_error_t place_fast(tigris_mem_t *mem, uint16_t tidx, uint32_t 
     return err;
 }
 
+static int lists_tensor(const uint16_t *list, uint16_t count, uint16_t tidx)
+{
+    int found = 0;
+    for (uint16_t i = 0u; i < count; i++) {
+        if (list[i] == tidx)
+            found = 1;
+    }
+    return found;
+}
+
+/* Input rows [*in_start, *in_end) that output rows [out_start, out_end) of a
+ * window read, and the padding rows outside the input; the same rows where an
+ * op has no window (sp NULL). */
+static void band_source_rows(const tigris_spatial_attrs_t *sp, int32_t in_rows,
+                             int32_t out_start, int32_t out_end,
+                             int32_t *in_start, int32_t *in_end,
+                             int32_t *pad_top, int32_t *pad_bottom)
+{
+    *in_start = out_start;
+    *in_end = out_end;
+    *pad_top = 0;
+    *pad_bottom = 0;
+    if (sp == NULL)
+        return;
+    int32_t dilation = sp->dilation_h ? sp->dilation_h : 1;
+    *in_start = out_start * sp->stride_h - sp->pad_top;
+    *in_end = (out_end - 1) * sp->stride_h - sp->pad_top + (sp->kernel_h - 1) * dilation + 1;
+    if (*in_start < 0) {
+        *pad_top = -*in_start;
+        *in_start = 0;
+    }
+    if (*in_end > in_rows) {
+        *pad_bottom = *in_end - in_rows;
+        *in_end = in_rows;
+    }
+}
+
+/* Move the pointers of an op's inputs by `rows` rows, but for an input one row
+ * high that every band reads whole. */
+static void shift_inputs(const tigris_plan_t *plan, const uint16_t *ins, uint8_t count,
+                         int32_t in_rows, int32_t rows, tigris_mem_t *mem)
+{
+    for (uint8_t k = 0; k < count; k++) {
+        const tigris_tensor_t *in = &plan->tensors[ins[k]];
+        if (tigris_tensor_shape(plan, in)[1] != in_rows || lists_tensor(ins, k, ins[k]))
+            continue;
+        mem->tensor_ptrs[ins[k]] = (uint8_t *)mem->tensor_ptrs[ins[k]] +
+            (ptrdiff_t)rows * (ptrdiff_t)(in->size_bytes / (uint32_t)in_rows);
+    }
+}
+
+/* An op of a stage that runs whole, described as a stage of its own. */
+static tigris_stage_t one_op_stage(const tigris_plan_t *plan, const tigris_stage_t *stage, uint16_t j)
+{
+    const tigris_op_t *op = &plan->ops[tigris_stage_ops(plan, stage)[j]];
+    tigris_stage_t one;
+    memset(&one, 0, sizeof(one));
+    one.ops_off = (uint16_t)(stage->ops_off + j);
+    one.ops_count = 1;
+    one.inputs_off = op->inputs_off;
+    one.inputs_count = op->num_inputs;
+    one.outputs_off = op->outputs_off;
+    one.outputs_count = op->num_outputs;
+    one.tile_plan_idx = TIGRIS_NO_TILE_PLAN;
+    one.chain_id = TIGRIS_NO_CHAIN;
+    return one;
+}
+
+/* Place the output of op j over an input that ends with it, for a stage that
+ * runs whole in a compacted fast arena without room for both. The op then runs
+ * in bands of rows, as a height stripe would run it, and each band writes only
+ * bytes that it and the bands after it do not read, so any kernel may run it.
+ * Returns the rows per band, or 0 where the op cannot run this way or the
+ * bytes do not suffice either. */
+static TIGRIS_NOINLINE int32_t place_op_over_input(
+    const tigris_plan_t *plan, const tigris_stage_t *stage, uint16_t j,
+    tigris_mem_t *mem, const uint16_t *last_use_op)
+{
+    const uint16_t op_idx = tigris_stage_ops(plan, stage)[j];
+    const tigris_op_t *op = &plan->ops[op_idx];
+    const uint16_t *ins = tigris_op_inputs(plan, op);
+    const uint16_t y = tigris_op_outputs(plan, op)[0];
+    const tigris_tensor_t *out = &plan->tensors[y];
+    const int32_t *shape_y = tigris_tensor_shape(plan, out);
+    const tigris_stage_t one = one_op_stage(plan, stage, j);
+
+    if (op->num_inputs == 0u || op->num_outputs != 1u || out->ndim != 4u || shape_y[0] != 1 ||
+        shape_y[1] <= 1 || tigris_height_upsample_op(op->op_type) ||
+        tigris_op_independent_band(plan, op, op_idx, 0) ||
+        tigris_stage_stripe_banding(plan, &one, TIGRIS_BAND_HELD_BY_STRIPE) != TIGRIS_OK)
+        return 0;
+
+    const arena_t fast = {mem->fast_base, mem->fast_reserved, mem->fast_size};
+    const int32_t in_rows = tigris_tensor_shape(
+        plan, &plan->tensors[tigris_stage_band_input(plan, &one, TIGRIS_BAND_HELD_BY_STRIPE)])[1];
+    const int spatial = tigris_height_spatial_op(op->op_type);
+    const uint32_t row_y = out->size_bytes / (uint32_t)shape_y[1];
+    const uint32_t size_y = TILE_ALIGN_UP(out->size_bytes);
+    uint64_t more = UINT64_MAX;     /* bytes past the live ones, which hold x */
+    uint64_t least = 0u;            /* x above y before the rows of one band */
+    uint16_t x = UINT16_MAX;
+    for (uint8_t k = 0; k < op->num_inputs; k++) {
+        const tigris_tensor_t *in = &plan->tensors[ins[k]];
+        const uintptr_t ptr = (uintptr_t)mem->tensor_ptrs[ins[k]];
+        if (last_use_op[ins[k]] != j || tigris_tensor_shape(plan, in)[1] != in_rows ||
+            ptr < (uintptr_t)fast.base + fast.first || ptr >= (uintptr_t)fast.base + fast.size)
+            continue;
+        const uint32_t size_x = TILE_ALIGN_UP(in->size_bytes);
+        uint64_t lead = overwrite_lead(in->size_bytes / (uint32_t)in_rows, row_y, shape_y[1],
+                                       spatial ? op->spatial.stride_h : 1,
+                                       spatial ? op->spatial.pad_top : 0);
+        uint64_t extra = overwrite_pair(size_x, size_y, TILE_ALIGN_UP(lead + row_y)) - size_x;
+        if (extra < more) {
+            more = extra;
+            least = lead;
+            x = ins[k];
+        }
+    }
+    if (x == UINT16_MAX || more > fast.size - mem->fast_used)
+        return 0;
+
+    /* The free bytes let a band take more rows. */
+    uint64_t rows = (((uint64_t)fast.size - mem->fast_used) & ~(uint64_t)(TIGRIS_TENSOR_ALIGN - 1u));
+    rows = rows > least + row_y ? (rows - least) / row_y : 1u;
+    if (rows > (uint64_t)shape_y[1])
+        rows = (uint64_t)shape_y[1];
+    uint32_t next;
+    uint32_t high;
+    if (place_over_input(mem, plan, &fast, x, y, (uint32_t)TILE_ALIGN_UP(least + rows * row_y), 0u,
+                         &next, &high) != TIGRIS_MEM_OK)
+        return 0;
+    mem->fast_used = high == fast.size ? next : fast.size;
+    tigris_mem_note_fast_peak(mem);
+    return (int32_t)rows;
+}
+
+/* Run op j of a stage that runs whole in bands of `band` rows, reading and
+ * writing the full tensors in place. */
+static TIGRIS_NOINLINE tigris_exec_error_t run_op_in_bands(
+    const tigris_plan_t *plan, const tigris_stage_t *stage, uint16_t j, int32_t band,
+    tigris_mem_t *mem, tigris_kernel_fn kernel, void *user_ctx)
+{
+    const uint16_t op_idx = tigris_stage_ops(plan, stage)[j];
+    const tigris_op_t *op = &plan->ops[op_idx];
+    const uint16_t *ins = tigris_op_inputs(plan, op);
+    const uint16_t y = tigris_op_outputs(plan, op)[0];
+    const int32_t *shape_y = tigris_tensor_shape(plan, &plan->tensors[y]);
+    const uint32_t row_y = plan->tensors[y].size_bytes / (uint32_t)shape_y[1];
+    const tigris_stage_t one = one_op_stage(plan, stage, j);
+    const int32_t *shape_x = tigris_tensor_shape(
+        plan, &plan->tensors[tigris_stage_band_input(plan, &one, TIGRIS_BAND_HELD_BY_STRIPE)]);
+    const tigris_spatial_attrs_t *sp = tigris_height_spatial_op(op->op_type) ? &op->spatial : NULL;
+    uint8_t *out = (uint8_t *)mem->tensor_ptrs[y];
+    int32_t at = 0;                 /* input row the pointers stand at */
+    int failed = 0;
+
+    for (int32_t start = 0; failed == 0 && start < shape_y[1]; start += band) {
+        int32_t end = shape_y[1] - start < band ? shape_y[1] : start + band;
+        int32_t in_start, in_end, pad_top, pad_bottom;
+        band_source_rows(sp, shape_x[1], start, end, &in_start, &in_end, &pad_top, &pad_bottom);
+        shift_inputs(plan, ins, op->num_inputs, shape_x[1], in_start - at, mem);
+        at = in_start;
+        mem->tensor_ptrs[y] = out + (size_t)start * row_y;
+        mem->tile.active = 1;
+        mem->tile.out_row_origin = start;
+        mem->tile.in_row_origin = in_start;
+        mem->tile.in_h = in_end - in_start;
+        mem->tile.out_h = end - start;
+        mem->tile.in_w = shape_x[2];
+        mem->tile.out_w = shape_y[2];
+        mem->tile.pad_top = (uint16_t)pad_top;
+        mem->tile.pad_bottom = (uint16_t)pad_bottom;
+        failed = TRACED_KERNEL(kernel, plan, op, op_idx, mem, user_ctx);
+    }
+    memset(&mem->tile, 0, sizeof(mem->tile));
+    shift_inputs(plan, ins, op->num_inputs, shape_x[1], -at, mem);
+    mem->tensor_ptrs[y] = out;
+    return failed != 0 ? TIGRIS_EXEC_ERR_KERNEL : TIGRIS_EXEC_OK;
+}
+
+static uint32_t stage_slow_bytes(
+    const tigris_plan_t *plan, const tigris_stage_t *stage, const tigris_mem_t *mem,
+    tigris_band_kind_t arm, const uint16_t *last_consumer, uint16_t s, int outputs_in_fast);
+
 static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
     const tigris_plan_t *plan,
     const tigris_stage_t *stage,
@@ -1040,16 +1441,28 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
     const int32_t *slot = workspace->slot;
     const uint16_t *born = workspace->born;
 
-    /* Load stage inputs; one already in this stage's fast region is read in place. */
-    for (uint16_t i = 0; i < stage->inputs_count; i++) {
+    /* Load stage inputs; one already in this stage's fast region is read in place.
+     * Where the plan allows it, those nothing reads again load first and give
+     * their slow bytes to the stage's outputs. */
+    const uint16_t index = (uint16_t)(stage - plan->stages);
+    const int overwrite = overwrites_inputs(plan) && !outputs_in_fast;
+    for (uint32_t n = overwrite ? 0u : stage->inputs_count; n < 2u * (uint32_t)stage->inputs_count; n++) {
+        uint16_t i = (uint16_t)(n % stage->inputs_count);
         uint16_t tidx = sin[i];
+        int ends = overwrite && workspace->last_consumer[tidx] == index;
+        if (n == stage->inputs_count && overwrite)
+            make_slow_room(mem, plan, stage_slow_bytes(plan, stage, mem, TIGRIS_BAND_KIND_NONE,
+                                                       workspace->last_consumer, index, 0));
+        if (ends != (n < stage->inputs_count))
+            continue;
         const uint8_t *held = (const uint8_t *)mem->tensor_ptrs[tidx];
         if (held >= mem->fast_base + mem->fast_reserved &&
             held < mem->fast_base + mem->fast_used) {
             saved_slow[i] = NULL;
             continue;
         }
-        saved_slow[i] = mem->tensor_ptrs[tidx];
+        /* A model input the caller holds outside the pool is restored after the stage. */
+        saved_slow[i] = ends && in_slow_pool(mem, held) ? NULL : mem->tensor_ptrs[tidx];
 
         tigris_mem_error_t merr;
         if ((placed != 0) && (slot[tidx] >= 0) && (born[tidx] == BORN_INPUT)) {
@@ -1084,8 +1497,10 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
         }
 
         /* Allocate outputs at their offsets, or else bump with compaction
-         * retry on OOM and slow fallback. A bumped allocation that takes
-         * bytes ends the placement: it may sit where a later offset lies. */
+         * retry on OOM, then over an input that ends here, then in slow. A
+         * bumped allocation that takes bytes ends the placement: it may sit
+         * where a later offset lies. */
+        int32_t band = 0;
         for (uint8_t k = 0; k < op->num_outputs; k++) {
             uint16_t tidx = outs[k];
             if (!mem->tensor_ptrs[tidx]) {
@@ -1106,6 +1521,11 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
                     compact_fast(mem, plan);
                     merr = tigris_mem_alloc_fast(
                         mem, tidx, plan->tensors[tidx].size_bytes);
+                    if (merr != TIGRIS_MEM_OK && overwrites_inputs(plan)) {
+                        band = place_op_over_input(plan, stage, j, mem, last_use_op);
+                        if (band > 0)
+                            merr = TIGRIS_MEM_OK;
+                    }
                     if (merr != TIGRIS_MEM_OK) {
                         /* Overflow to slow (PSRAM) as last resort */
                         merr = tigris_mem_alloc_slow(
@@ -1122,9 +1542,12 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
             }
         }
 
-        int kret = TRACED_KERNEL(kernel, plan, op, op_idx, mem, user_ctx);
-        if (kret != 0)
+        if (band > 0) {
+            if (run_op_in_bands(plan, stage, j, band, mem, kernel, user_ctx) != TIGRIS_EXEC_OK)
+                return TIGRIS_EXEC_ERR_KERNEL;
+        } else if (TRACED_KERNEL(kernel, plan, op, op_idx, mem, user_ctx) != 0) {
             return TIGRIS_EXEC_ERR_KERNEL;
+        }
 
         /* Free tensors whose last use was this op */
         const uint16_t *ins = tigris_op_inputs(plan, op);
@@ -1225,16 +1648,6 @@ static uint64_t nhwc_band_bytes(const tigris_plan_t *plan, uint16_t tensor_idx,
     return (uint64_t)(uint32_t)shape[0] * (uint32_t)rows *
            (cols != 0 ? (uint32_t)cols : width) * channels *
            (tensor->size_bytes / elements);
-}
-
-static int lists_tensor(const uint16_t *list, uint16_t count, uint16_t tidx)
-{
-    int found = 0;
-    for (uint16_t i = 0u; i < count; i++) {
-        if (list[i] == tidx)
-            found = 1;
-    }
-    return found;
 }
 
 /* A banded run leaves its op outputs on band buffers of the reset fast arena.
@@ -1417,12 +1830,11 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_tiled(
         eff_kh = 1;
     }
 
-    for (uint16_t i = 0; i < stage->outputs_count; i++) {
-        uint16_t tidx = sout[i];
-        if (tigris_mem_alloc_slow(mem, tidx, plan->tensors[tidx].size_bytes) != TIGRIS_MEM_OK)
-            return TIGRIS_EXEC_ERR_MEM;
-        out_slow_bases[i] = mem->tensor_ptrs[tidx];
-    }
+    if (place_band_outputs(plan, mem, workspace->last_consumer, stage, stage,
+                           full_in_h, stride, orig_pad_top) != TIGRIS_MEM_OK)
+        return TIGRIS_EXEC_ERR_MEM;
+    for (uint16_t i = 0; i < stage->outputs_count; i++)
+        out_slow_bases[i] = mem->tensor_ptrs[sout[i]];
 
     /* 2. Save slow ptrs for stage inputs */
     void **in_slow_bases = workspace->input_ptrs;
@@ -1467,25 +1879,9 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_tiled(
                 plan, &plan->ops[sp_op_idx], out_start, out_end, &in_start);
             if (source_rows <= 0) return TIGRIS_EXEC_ERR_TILE;
             in_end = in_start + source_rows;
-        } else if (sp_attrs) {
-            /* First input row needed: out_start * stride - pad_top */
-            in_start = out_start * stride - orig_pad_top;
-            /* Last input row needed: (out_end - 1) * stride - pad_top + eff_kh - 1 */
-            in_end = (out_end - 1) * stride - orig_pad_top + eff_kh;
-
-            /* Compute effective padding from clamping */
-            if (in_start < 0) {
-                eff_pad_top = (int32_t)(-in_start);
-                in_start = 0;
-            }
-            if (in_end > full_in_h) {
-                eff_pad_bottom = in_end - full_in_h;
-                in_end = full_in_h;
-            }
         } else {
-            /* Pointwise-only: 1:1 mapping */
-            in_start = out_start;
-            in_end   = out_end;
+            band_source_rows(sp_attrs, full_in_h, out_start, out_end,
+                             &in_start, &in_end, &eff_pad_top, &eff_pad_bottom);
         }
 
         if (stats) stats->total_tiles++;
@@ -2597,8 +2993,9 @@ static tigris_exec_error_t run_row_band(
  * only ever overwrites rows the band already consumed. That holds while the
  * mapping is 1:1 in both directions, which is what an identical row view plus
  * an identical size says, and while nothing after this stage reads the input.
- * A model input stays out of it: the buffer belongs to the caller, who may
- * still hold the values for a second run.
+ * A model input stays out of it unless the plan says it may be overwritten:
+ * the buffer belongs to the caller, who may still hold the values for a second
+ * run.
  */
 static int row_band_output_may_alias_input(
     const tigris_plan_t  *plan,
@@ -2623,7 +3020,7 @@ static int row_band_output_may_alias_input(
         return 0;
     for (uint8_t i = 0; i < plan->header->num_model_inputs; i++) {
         if (plan->model_inputs[i] == sin[0])
-            return 0;
+            return overwrites_inputs(plan);
     }
     return 1;
 }
@@ -3659,16 +4056,18 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_chain_tiled(
     memset(out_slow_bases, 0,
            workspace->output_capacity * sizeof(*out_slow_bases));
 
-    for (uint16_t i = 0; i < last_stage->outputs_count; i++) {
-        uint16_t tidx = last_sout[i];
-        tigris_mem_error_t merr = tigris_mem_alloc_slow(
-            mem, tidx, plan->tensors[tidx].size_bytes);
-        if (merr != TIGRIS_MEM_OK) {
-            CHAIN_DBG_MEM(mem);
-            return TIGRIS_EXEC_ERR_MEM;
-        }
-        out_slow_bases[i] = mem->tensor_ptrs[tidx];
+    int32_t chain_stride = 1, chain_pad = 0;
+    for (uint16_t c = 0; c < num_chain; c++) {
+        chain_pad += info[c].orig_pad_top * chain_stride;
+        chain_stride *= info[c].stride_h;
     }
+    if (place_band_outputs(plan, mem, workspace->last_consumer, stages[0], last_stage,
+                           info[0].full_in_h, chain_stride, chain_pad) != TIGRIS_MEM_OK) {
+        CHAIN_DBG_MEM(mem);
+        return TIGRIS_EXEC_ERR_MEM;
+    }
+    for (uint16_t i = 0; i < last_stage->outputs_count; i++)
+        out_slow_bases[i] = mem->tensor_ptrs[last_sout[i]];
 
     /* 2. Save slow ptrs for first stage's inputs */
     const tigris_stage_t *first_stage = stages[0];
@@ -4276,10 +4675,6 @@ tigris_exec_error_t tigris_run_with_state(
          * kind, its record and the arena decide. */
         if (stage->chain_len >= 2 && stage->chain_id == s) {
             /* First stage of a chain - execute entire chain, which stores the last one's outputs */
-            const tigris_stage_t *last = &plan->stages[s + stage->chain_len - 1u];
-            if (slow_is_split(mem))
-                make_slow_room(mem, plan, unplaced_bytes(mem, plan, tigris_stage_outputs(plan, last),
-                                                         last->outputs_count));
             tigris_exec_error_t err = exec_chain_tiled(
                 run_plan, s, stage->chain_len, mem, kernel, user_ctx,
                 workspace, stats);
@@ -4326,7 +4721,11 @@ tigris_exec_error_t tigris_run_with_state(
             result = prepare_stage_weights(plan, s, mem, weight_gap, &stage_plan, &run_plan, stats);
             if (result != TIGRIS_EXEC_OK)
                 goto restore_fast_arena;
-            if (slow_is_split(mem))
+            /* A height stripe makes room as it places its outputs, and so does a
+             * stage that runs whole once it has loaded the inputs it may overwrite. */
+            if (slow_is_split(mem) && route.arm != TIGRIS_BAND_KIND_STRIPE &&
+                !(route.arm == TIGRIS_BAND_KIND_NONE && !io_in_fast && stage->inputs_count > 0u &&
+                  overwrites_inputs(plan)))
                 make_slow_room(mem, plan, stage_slow_bytes(plan, stage, mem, route.arm,
                                                            last_consumer, s, io_in_fast));
             switch (route.arm) {

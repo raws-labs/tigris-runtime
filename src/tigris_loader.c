@@ -2297,7 +2297,8 @@ static tigris_error_t load_header_and_directory(tigris_load_state_t *ctx)
     /* A flag this runtime does not know may change what the plan computes. */
     if (ctx->hdr->version >= TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE &&
         (ctx->hdr->flags & ~(TIGRIS_FLAG_XIP | TIGRIS_FLAG_QUANTIZE_TIES_EVEN |
-                             TIGRIS_FLAG_QUANTIZE_RECIPROCAL)) != 0u)
+                             TIGRIS_FLAG_QUANTIZE_RECIPROCAL |
+                             TIGRIS_FLAG_OVERWRITE_INPUTS)) != 0u)
         return TIGRIS_ERR_BAD_VERSION;
 
     if (ctx->hdr->file_size != ctx->buf_len)

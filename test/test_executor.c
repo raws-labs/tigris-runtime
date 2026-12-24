@@ -1674,7 +1674,7 @@ static void test_esp_pad_workspace_covers_chain_edge_tiles(void)
             int32_t tile_h = 0, tile_w = 0;
             uint32_t reserved = 0;
             TEST_ASSERT(tigris_accel_esp_conv_tile_input_dims(
-                            &plan, i, x_shape[1], x_shape[2], op->spatial.stride_h,
+                            &plan, i, 0u, x_shape[1], x_shape[2], op->spatial.stride_h,
                             op->spatial.stride_w, op->spatial.kernel_h,
                             op->spatial.kernel_w, &tile_h, &tile_w),
                         "a chain Conv has a tile input rect");
@@ -3121,6 +3121,201 @@ static void test_exec_compaction_preserves_data(void)
     TEST_ASSERT_EQ(((uint8_t *)ptrs[2])[47], 0x6b, "overflow output preserved");
     for (size_t i = 96u; i < sizeof(slow); i++)
         TEST_ASSERT_EQ(slow[i], 0xa5, "slow arena canary");
+}
+
+typedef enum { OVERWRITE_CHAIN, OVERWRITE_STRIPE, OVERWRITE_WHOLE, OVERWRITE_OPERATORS } overwrite_unit_t;
+
+enum {
+    OVERWRITE_ROWS = 16,
+    OVERWRITE_ROW = 32,                                   /* bytes of eight floats */
+    OVERWRITE_SIZE = OVERWRITE_ROWS * OVERWRITE_ROW,
+    OVERWRITE_KEPT = 64,                                  /* bytes of a tensor the run keeps */
+};
+
+/* Two 3x3 max pools, t0 -> t1 -> t2, as a chain or as two stages that run
+ * whole, or a pool and a Relu in one stage, banded or whole. Tensors 3 and 4
+ * are model inputs and outputs, which the run keeps in slow memory. They and
+ * t0 lie at offsets `at` in a pool of slow_size bytes, or t0 in `outside`
+ * where that is given. */
+static tigris_exec_error_t run_overwrite(
+    overwrite_unit_t unit, uint32_t flags, uint32_t fast_size, uint32_t slow_size,
+    const uint32_t at[3], float *outside, float *output, tigris_exec_stats_t *stats)
+{
+    static const int32_t shapes[] = {1, OVERWRITE_ROWS, 8, 1, OVERWRITE_KEPT / 4};
+    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
+    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[4096];
+    static uint8_t workspace[8192];
+    tigris_file_header_t header;
+    tigris_tensor_t tensors[5];
+    tigris_op_t ops[2];
+    tigris_stage_t stages[2];
+    tigris_tile_plan_v11_t tile;
+    uint16_t pool[PLAN_FIXTURE_POOL(2) + 6u];
+    tigris_plan_t plan;
+    tigris_mem_t mem;
+    void *ptrs[5];
+    const int one_stage = unit == OVERWRITE_STRIPE || unit == OVERWRITE_OPERATORS;
+
+    plan_fixture_chain(&plan, &header, tensors, ops, stages, pool, shapes, 2, one_stage);
+    header.version = TIGRIS_SCHEMA_VERSION;
+    header.flags = flags;
+    header.num_tensors = 5;
+    header.num_model_inputs = 3;
+    header.num_model_outputs = 3;
+    memset(&tensors[3], 0, 2u * sizeof(tensors[0]));
+    for (uint16_t i = 0; i < 5u; i++) {
+        tensors[i].dtype = 1;
+        tensors[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
+        tensors[i].ndim = i < 3u ? 4u : 1u;
+        tensors[i].shape_off = i < 3u ? 0u : 4u;
+        tensors[i].size_bytes = i < 3u ? OVERWRITE_SIZE : OVERWRITE_KEPT;
+    }
+    uint16_t *io = &pool[PLAN_FIXTURE_POOL(2)];
+    io[0] = 0; io[1] = 3; io[2] = 4; io[3] = 2; io[4] = 3; io[5] = 4;
+    plan.model_inputs = io;
+    plan.model_outputs = &io[3];
+    for (uint16_t i = 0; i < 2u; i++) {
+        ops[i].op_type = one_stage && i == 1u ? TIGRIS_OP_RELU : TIGRIS_OP_MAX_POOL;
+        ops[i].stage = one_stage ? 0u : i;
+        ops[i].weight_idx = TIGRIS_NO_WEIGHT;
+        ops[i].bias_idx = TIGRIS_NO_WEIGHT;
+        if (ops[i].op_type == TIGRIS_OP_MAX_POOL)
+            ops[i].spatial = (tigris_spatial_attrs_t){
+                .kernel_h = 3, .kernel_w = 3, .stride_h = 1, .stride_w = 1, .pad_top = 1,
+                .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .dilation_h = 1, .dilation_w = 1,
+                .group = 1};
+    }
+    if (unit == OVERWRITE_CHAIN) {
+        for (uint16_t i = 0; i < 2u; i++) {
+            stages[i].chain_id = 0;
+            stages[i].chain_len = 2;
+        }
+        stages[0].chain_tile_h = 3;
+    } else if (unit == OVERWRITE_STRIPE) {
+        memset(&tile, 0, sizeof(tile));
+        tile.choices.tileable = 1;
+        tile.choices.axis = TIGRIS_TILE_AXIS_HEIGHT_OR_LENGTH;
+        tile.choices.output_band_extent = 3;
+        tile.facts = (tigris_tile_facts_t){
+            .tile_extent = 3, .num_tiles = 6, .original_extent = OVERWRITE_ROWS, .halo = 2,
+            .band_axis = 1, .band = TIGRIS_BAND_KIND_STRIPE};
+        header.num_tile_plans = 1;
+        plan.tile_plans_v11 = &tile;
+        stages[0].tile_plan_idx = 0;
+    }
+
+    memset(stats, 0, sizeof(*stats));
+    memset(slow, 0xa5, sizeof(slow));
+    if (tigris_mem_init(&mem, ptrs, 5, fast, fast_size, slow, slow_size) != TIGRIS_MEM_OK)
+        return TIGRIS_EXEC_ERR_MEM;
+    static const uint16_t placed[3] = {3, 0, 4};
+    for (uint16_t i = 0; i < 3u; i++) {
+        const uint16_t t = placed[i];
+        const int held = t != 0u || outside == NULL;
+        ptrs[t] = held ? (void *)(slow + at[i]) : (void *)outside;
+        if (held) {
+            mem.slow_used += tensors[t].size_bytes;
+            mem.slow_next = at[i] + tensors[t].size_bytes;
+        }
+        if (t != 0u)
+            memset(ptrs[t], 0x30 + t, OVERWRITE_KEPT);
+    }
+    for (int32_t i = 0; i < OVERWRITE_SIZE / 4; i++)
+        ((float *)ptrs[0])[i] = (float)((i * 37) % 101) - 50.0f;
+
+    tigris_exec_error_t err = tigris_run_with_workspace_buffer(
+        &plan, &mem, tigris_dispatch_kernel, NULL, stats, workspace, sizeof(workspace));
+    for (size_t i = slow_size; i < sizeof(slow); i++)
+        TEST_ASSERT_EQ(slow[i], 0xa5, "no write past the slow pool");
+    if (err != TIGRIS_EXEC_OK)
+        return err;
+    memcpy(output, ptrs[2], OVERWRITE_SIZE);
+    for (uint16_t t = 3; t < 5u; t++) {
+        for (size_t i = 0; i < OVERWRITE_KEPT; i++)
+            TEST_ASSERT_EQ(((const uint8_t *)ptrs[t])[i], 0x30 + t, "a kept tensor survives the run");
+    }
+    return err;
+}
+
+/* With TIGRIS_FLAG_OVERWRITE_INPUTS a unit runs in its input, the tensors the
+ * run keeps, and the rows its output runs ahead of the bands still to read:
+ * two rows for a chain of two 3x3 pools, one for one pool. The free bytes may
+ * lie anywhere between the tensors. */
+static void test_exec_overwrites_a_consumed_input(void)
+{
+    printf("  test_exec_overwrites_a_consumed_input...\n");
+    static const uint32_t ahead[3] = {2u * OVERWRITE_ROW, OVERWRITE_ROW, 0u};
+    static const uint32_t roomy[3] = {0u, 256u, 1024u};
+    for (int unit = OVERWRITE_CHAIN; unit <= OVERWRITE_WHOLE; unit++) {
+        float expected[OVERWRITE_SIZE / 4], out[OVERWRITE_SIZE / 4];
+        tigris_exec_stats_t stats;
+        const uint32_t fast = unit == OVERWRITE_WHOLE ? 4096u : 512u;
+        TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, 0u, fast, 4096u, roomy, NULL, expected, &stats),
+                       TIGRIS_EXEC_OK, "the unit runs beside its input");
+        TEST_ASSERT_EQ(stats.total_tiles > 0u, unit != OVERWRITE_WHOLE, "the unit runs as built");
+
+        const uint32_t free_bytes = ALIGN_UP(ahead[unit]);
+        const uint32_t size = OVERWRITE_SIZE + 2u * OVERWRITE_KEPT + free_bytes;
+        for (int gap = 0; gap < 4; gap++) {
+            const uint32_t at[3] = {
+                gap == 0 ? free_bytes : 0u,
+                OVERWRITE_KEPT + (gap <= 1 ? free_bytes : 0u),
+                OVERWRITE_KEPT + OVERWRITE_SIZE + (gap <= 2 ? free_bytes : 0u)};
+            memset(out, 0, sizeof(out));
+            TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, TIGRIS_FLAG_OVERWRITE_INPUTS, fast,
+                                         size, at, NULL, out, &stats),
+                           TIGRIS_EXEC_OK, "the output takes the input's bytes");
+            TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
+            TEST_ASSERT(stats.slow_peak <= size, "the peak is the pool");
+            TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, 0u, fast, size, at, NULL, out, &stats),
+                           TIGRIS_EXEC_ERR_MEM, "a plan without the flag keeps its input");
+        }
+        if (free_bytes != 0u) {
+            const uint32_t packed[3] = {0u, OVERWRITE_KEPT, OVERWRITE_KEPT + OVERWRITE_SIZE};
+            TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, TIGRIS_FLAG_OVERWRITE_INPUTS, fast,
+                                         size - free_bytes, packed, NULL, out, &stats),
+                           TIGRIS_EXEC_ERR_MEM, "the rows ahead need room");
+        }
+
+        /* An input the caller holds elsewhere is read there and kept. */
+        float outside[OVERWRITE_SIZE / 4];
+        const uint32_t ends[3] = {0u, 0u, OVERWRITE_KEPT};
+        TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, TIGRIS_FLAG_OVERWRITE_INPUTS, fast,
+                                     OVERWRITE_SIZE + 2u * OVERWRITE_KEPT, ends, outside, out, &stats),
+                       TIGRIS_EXEC_OK, "an input outside the pool");
+        TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
+        int kept = 1;
+        for (int32_t i = 0; i < OVERWRITE_SIZE / 4; i++)
+            kept &= outside[i] == (float)((i * 37) % 101) - 50.0f;
+        TEST_ASSERT(kept, "an input outside the pool keeps its bytes");
+    }
+}
+
+/* In a stage that runs whole an operator writes over the input that ends at
+ * it: a 3x3 pool one padded row and one output row behind it, a Relu one row.
+ * More memory makes the bands taller, down to one call. */
+static void test_exec_operator_overwrites_its_input(void)
+{
+    printf("  test_exec_operator_overwrites_its_input...\n");
+    static const uint32_t at[3] = {0u, OVERWRITE_KEPT, OVERWRITE_KEPT + OVERWRITE_SIZE};
+    const uint32_t slow = OVERWRITE_SIZE + 2u * OVERWRITE_KEPT;
+    const uint32_t least = OVERWRITE_SIZE + ALIGN_UP(2u * OVERWRITE_ROW);
+    float expected[OVERWRITE_SIZE / 4], out[OVERWRITE_SIZE / 4];
+    tigris_exec_stats_t stats;
+    TEST_ASSERT_EQ(run_overwrite(OVERWRITE_OPERATORS, 0u, 4096u, 4096u, at, NULL, expected, &stats),
+                   TIGRIS_EXEC_OK, "the operators run beside their inputs");
+    for (uint32_t fast = least; fast <= 2u * OVERWRITE_SIZE; fast += TIGRIS_TENSOR_ALIGN) {
+        memset(out, 0, sizeof(out));
+        TEST_ASSERT_EQ(run_overwrite(OVERWRITE_OPERATORS, TIGRIS_FLAG_OVERWRITE_INPUTS, fast, slow,
+                                     at, NULL, out, &stats),
+                       TIGRIS_EXEC_OK, "the output takes the input's bytes");
+        TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
+    }
+    TEST_ASSERT_EQ(run_overwrite(OVERWRITE_OPERATORS, TIGRIS_FLAG_OVERWRITE_INPUTS,
+                                 least - TIGRIS_TENSOR_ALIGN, slow, at, NULL, out, &stats),
+                   TIGRIS_EXEC_ERR_MEM, "the rows ahead need room");
+    TEST_ASSERT_EQ(run_overwrite(OVERWRITE_OPERATORS, 0u, least, slow, at, NULL, out, &stats),
+                   TIGRIS_EXEC_ERR_MEM, "a plan without the flag keeps its input");
 }
 
 /* The last stage of a chain stores the output of a padded pool and that of the
@@ -4817,6 +5012,8 @@ int main(void)
     test_exec_chained_convtranspose_fails_closed();
     test_exec_compaction_preserves_data();
     test_exec_compact_slow_align();
+    test_exec_overwrites_a_consumed_input();
+    test_exec_operator_overwrites_its_input();
     test_exec_chain_stores_an_output_ahead_of_a_window();
     test_exec_slow_pool_moves_nothing();
     test_exec_reshape_alias();

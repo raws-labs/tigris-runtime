@@ -633,6 +633,62 @@ static void test_queries_and_prepare(void)
                 "unrepresentable total fails closed");
 }
 
+/* The scratch a stage leaves room for is lent by the executor, not reserved. */
+static void test_scratch_in_slow_memory(void)
+{
+    static uint16_t indices[3] = {0, 1, 0};
+    fixture_t fx;
+    tigris_stage_t stage;
+    tigris_mem_t mem;
+    void *ptrs[2];
+    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    build_fixture(&fx);
+    attach_quant(&fx, 0, 0, 4);
+    attach_weights(&fx);
+    memset(&stage, 0, sizeof(stage));
+    stage.ops_off = 2;
+    stage.ops_count = 1;
+    fx.header.num_stages = 1;
+    fx.plan.stages = &stage;
+    fx.plan.index_pool = indices;
+
+    /* The 33 bytes the vendor asks for take 48; the stage holds 128 slow bytes. */
+    TEST_ASSERT(tigris_cmsis_nn_fast_arena_required_with_slow(&fx.plan, 256) == 160,
+                "a plan that does not state its slow memory reserves");
+    stage.slow_units = 2;
+    TEST_ASSERT(tigris_cmsis_nn_fast_arena_required_with_slow(&fx.plan, 176) == 100,
+                "48 free slow bytes hold the scratch");
+    TEST_ASSERT(tigris_cmsis_nn_fast_arena_required_with_slow(&fx.plan, 175) == 160,
+                "one byte less does not");
+    TEST_ASSERT(tigris_cmsis_nn_fast_arena_required(&fx.plan) == 160,
+                "the plain query reserves");
+    stage.slow_units = UINT16_MAX;
+    TEST_ASSERT(tigris_cmsis_nn_fast_arena_required_with_slow(&fx.plan, UINT32_MAX) == 160,
+                "a figure past the field reserves");
+    stage.slow_units = 2;
+
+    TEST_ASSERT(tigris_mem_init(&mem, ptrs, 2, fast_arena, 100, slow, 176) == TIGRIS_MEM_OK,
+                "memory manager initializes");
+    ptrs[0] = input_buf;
+    ptrs[1] = output_buf;
+    TEST_ASSERT(tigris_cmsis_nn_prepare(&fx.plan, &mem) == -1, "too small to reserve in");
+    TEST_ASSERT(tigris_cmsis_nn_prepare_with_slow(&fx.plan, &mem) == 0 && mem.fast_size == 100,
+                "nothing is reserved");
+    TEST_ASSERT(mem.borrow && mem.borrow(&fx.plan, 0) == 48, "the operator borrows its scratch");
+    TEST_ASSERT(dispatch(&fx, &mem) == -1 && call.calls == 0, "no scratch, no vendor call");
+    mem.lent = slow + 128;
+    mem.lent_size = 48;
+    TEST_ASSERT(dispatch(&fx, &mem) == 0 && call.ctx.buf == slow + 128 && call.ctx.size == 33,
+                "the vendor works in the loan");
+    TEST_ASSERT(tigris_cmsis_nn_deinit(&mem) == 0 && mem.borrow == NULL, "deinit ends the borrowing");
+
+    TEST_ASSERT(tigris_mem_init(&mem, ptrs, 2, fast_arena, 160, slow, 128) == TIGRIS_MEM_OK,
+                "memory manager without free slow memory");
+    TEST_ASSERT(tigris_cmsis_nn_prepare_with_slow(&fx.plan, &mem) == 0 && mem.fast_size == 112 &&
+                mem.borrow(&fx.plan, 0) == 0, "reserved instead");
+    TEST_ASSERT(tigris_cmsis_nn_deinit(&mem) == 0 && mem.fast_size == 160, "deinit gives it back");
+}
+
 static void test_conv_arguments(void)
 {
     fixture_t fx;
@@ -1041,6 +1097,7 @@ static void test_channel_mul_dispatch(void)
 int main(void)
 {
     test_queries_and_prepare();
+    test_scratch_in_slow_memory();
     test_conv_arguments();
     test_conv_tiles();
     test_depthwise_arguments();

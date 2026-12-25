@@ -533,7 +533,7 @@ typedef struct {
     uint16_t    outputs_off;        /* 12 */
     uint16_t    outputs_count;      /* 14 */
     uint16_t    tile_plan_idx;      /* 16: index into tile_plan table, 0xFFFF=none */
-    uint16_t    _pad0;              /* 18 */
+    uint16_t    slow_units;         /* 18: slow memory in use while it runs, see tigris_stage_slow_free() */
     uint16_t    chain_id;           /* 20: first stage of chain, 0xFFFF=standalone */
     uint16_t    chain_len;          /* 22: number of stages in chain (0=not in chain) */
     uint16_t    chain_tile_h;       /* 24: output tile height for last stage (on head) */
@@ -997,12 +997,21 @@ static inline tigris_tile_plan_v10_t tigris_stage_tiles(
     return result;
 }
 
+/* The unit of tigris_stage_t.slow_units, in bytes. */
+#define TIGRIS_SLOW_UNIT 64u
+
 /**
- * Get the model name string from the plan header.
- *
- * @param plan  Loaded plan.
- * @return Null-terminated model name string.
+ * Slow bytes a stage leaves free from its start to its end, of a buffer of
+ * slow_size bytes aligned to TIGRIS_TENSOR_ALIGN. A chain leaves the same bytes
+ * free in each of its stages. 0 where the plan does not state it.
  */
+static inline uint32_t tigris_stage_slow_free(const tigris_stage_t *stage, uint32_t slow_size)
+{
+    const uint32_t used = (uint32_t)stage->slow_units * TIGRIS_SLOW_UNIT;
+    return stage->slow_units == 0u || stage->slow_units == UINT16_MAX || used > slow_size
+        ? 0u : slow_size - used;
+}
+
 /** Whether the plan takes its model input row by row (TIGRIS_FLAG_STREAM_INPUT). */
 static inline int tigris_plan_streams_input(const tigris_plan_t *plan)
 {
@@ -1010,6 +1019,12 @@ static inline int tigris_plan_streams_input(const tigris_plan_t *plan)
            (plan->header->flags & TIGRIS_FLAG_STREAM_INPUT) != 0u;
 }
 
+/**
+ * Get the model name string from the plan header.
+ *
+ * @param plan  Loaded plan.
+ * @return Null-terminated model name string.
+ */
 static inline const char *tigris_model_name(const tigris_plan_t *plan)
 {
     return plan->strings + plan->header->model_name_str;

@@ -17,6 +17,7 @@
 #include "tigris_kernels_cmsis_nn.h"
 #include "tigris_accel_policy.h"
 #include "tigris_kernels_s8.h"
+#include "tigris_mem_internal.h"
 #include "tigris_op_config.h"
 
 #include "arm_nnfunctions.h"
@@ -29,6 +30,10 @@
  * the fast arena (mirrors tigris_esp_nn_prepare). Kernels then use that buffer
  * instead of stack VLAs - so the per-op CMSIS scratch (conv im2col can be many
  * KB on large models) can never overflow the stack.
+ *
+ * tigris_cmsis_nn_prepare_with_slow() reserves only what the operators need
+ * whose stage leaves too little slow memory free; the others borrow theirs
+ * from the executor (tigris_mem_t.lent) while their stage runs.
  *
  * A plan with a positive scratch query must be prepared before dispatch. */
 static uint8_t  *s_scratch = NULL;       /* arena region set by prepare(), or NULL */
@@ -55,10 +60,12 @@ static void cmsis_partition_workspace(
 }
 
 /* Return a 16-aligned scratch buffer of at least `need` bytes, or NULL. */
-static uint8_t *cmsis_scratch(uint32_t need)
+static uint8_t *cmsis_scratch(const tigris_mem_t *mem, uint32_t need)
 {
     if (s_scratch && need <= s_scratch_size)
         return s_scratch;
+    if (mem->lent && need <= mem->lent_size)
+        return mem->lent;
     if (need == 0)
         return s_zero_scratch;
     return NULL;
@@ -158,7 +165,7 @@ static int adapt_conv2d(
      * with wide loads: weights are 16-aligned by the compiler, scratch here. */
     int32_t buf_size = arm_convolve_wrapper_s8_get_buffer_size(
         &conv_params, &input_dims, &filter_dims, &output_dims);
-    uint8_t *scratch = cmsis_scratch(buf_size > 0 ? (uint32_t)buf_size : 0);
+    uint8_t *scratch = cmsis_scratch(mem, buf_size > 0 ? (uint32_t)buf_size : 0);
     if (!scratch)
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
@@ -211,7 +218,7 @@ static int adapt_depthwise_conv2d(
      * which needs the same alignment as the Conv kernels. */
     int32_t buf_size = arm_depthwise_conv_wrapper_s8_get_buffer_size(
         &dw_params, &input_dims, &filter_dims, &output_dims);
-    uint8_t *scratch = cmsis_scratch(buf_size > 0 ? (uint32_t)buf_size : 0);
+    uint8_t *scratch = cmsis_scratch(mem, buf_size > 0 ? (uint32_t)buf_size : 0);
     if (!scratch)
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
@@ -276,7 +283,7 @@ static int adapt_fully_connected(
     cmsis_nn_dims output_dims = { .n = N,  .h = 1, .w = 1, .c = OC };
 
     int32_t buf_size = arm_fully_connected_s8_get_buffer_size(&filter_dims);
-    uint8_t *scratch = cmsis_scratch(buf_size > 0 ? (uint32_t)buf_size : 0);
+    uint8_t *scratch = cmsis_scratch(mem, buf_size > 0 ? (uint32_t)buf_size : 0);
     if (!scratch)
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
@@ -351,7 +358,7 @@ static int adapt_avg_pool(
     cmsis_nn_dims output_dims = { .n = N, .h = OH, .w = OW, .c = C };
 
     int32_t buf_size = arm_avgpool_s8_get_buffer_size(OW, C);
-    uint8_t *scratch = cmsis_scratch(buf_size > 0 ? (uint32_t)buf_size : 0);
+    uint8_t *scratch = cmsis_scratch(mem, buf_size > 0 ? (uint32_t)buf_size : 0);
     if (!scratch)
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
@@ -367,8 +374,74 @@ static int adapt_avg_pool(
 
 /* Scratch sizing and reservation. */
 
+/* Scratch bytes the vendor kernel of an operator asks for, rounded up to 16,
+ * or UINT32_MAX. Raises *channels to the output channels whose quantization a
+ * call expands. */
+static uint32_t cmsis_op_scratch(const tigris_plan_t *plan, uint16_t index, uint32_t *channels)
+{
+    const tigris_op_t *op = &plan->ops[index];
+    if (tigris_accel_pre_route(TIGRIS_ACCEL_CMSIS_NN, plan, op, index, 0) ==
+        TIGRIS_ACCEL_ROUTE_S8_REF)
+        return 0;
+    const uint16_t *ins  = tigris_op_inputs(plan, op);
+    const uint16_t *outs = tigris_op_outputs(plan, op);
+    const int32_t *xs = tigris_tensor_shape(plan, &plan->tensors[ins[0]]);
+    const int32_t *ys = tigris_tensor_shape(plan, &plan->tensors[outs[0]]);
+    const tigris_quant_param_t *out_qp =
+        tigris_tensor_quant(plan, &plan->tensors[outs[0]]);
+    int32_t s = 0;
+
+    switch ((tigris_op_type_t)op->op_type) {
+    case TIGRIS_OP_CONV:
+    case TIGRIS_OP_DEPTHWISE: {
+        cmsis_nn_dims id = { .n = xs[0], .h = xs[1], .w = xs[2], .c = xs[3] };
+        cmsis_nn_dims od = { .n = ys[0], .h = ys[1], .w = ys[2], .c = ys[3] };
+        cmsis_nn_dims fd;
+        if ((tigris_op_type_t)op->op_type == TIGRIS_OP_CONV) {
+            cmsis_nn_conv_params cp;
+            cmsis_conv_setup(op, &id, &od, op->spatial.pad_top,
+                             op->spatial.pad_left, &cp, &fd);
+            s = arm_convolve_wrapper_s8_get_buffer_size(&cp, &id, &fd, &od);
+        } else {
+            cmsis_nn_dw_conv_params dp;
+            cmsis_dw_setup(op, &id, &od, op->spatial.pad_top,
+                           op->spatial.pad_left, &dp, &fd);
+            s = arm_depthwise_conv_wrapper_s8_get_buffer_size(&dp, &id, &fd, &od);
+        }
+        /* tigris_accel_channel_quant expands a per-tensor multiplier
+         * unless it already covers every output channel. */
+        if ((!out_qp || (out_qp->num_channels == 1u && ys[3] > 1)) && ys[3] > 0 &&
+            (uint32_t)ys[3] > *channels)
+            *channels = (uint32_t)ys[3];
+        break;
+    }
+    case TIGRIS_OP_FULLY_CONN: {
+        int OC = (plan->tensors[outs[0]].ndim >= 2) ? ys[1] : ys[0];
+        const tigris_tensor_t *xt = &plan->tensors[ins[0]];
+        int N = (plan->tensors[outs[0]].ndim >= 2) ? ys[0] : 1;
+        if (N <= 0 || xt->size_bytes > (uint32_t)INT_MAX)
+            return UINT32_MAX;
+        cmsis_nn_dims fd = { .n = (int)(xt->size_bytes / (uint32_t)N),
+                             .h = 1, .w = 1, .c = OC };
+        s = arm_fully_connected_s8_get_buffer_size(&fd);
+        break;
+    }
+    case TIGRIS_OP_AVG_POOL:
+    case TIGRIS_OP_GLOBAL_AVG:
+        s = arm_avgpool_s8_get_buffer_size(ys[2], xs[3]);
+        break;
+    default:
+        break;
+    }
+    if (s < 0 || s > INT32_MAX - 15)
+        return UINT32_MAX;
+    return ((uint32_t)s + 15u) & ~15u;
+}
+
+/* The workspace to reserve: the largest scratch and the largest quantization
+ * expansion. Scratch a stage's free part of `slow_size` bytes holds is left out. */
 static uint32_t cmsis_workspace_required(
-    const tigris_plan_t *plan, uint32_t *quant_bytes_out)
+    const tigris_plan_t *plan, uint32_t slow_size, uint32_t *quant_bytes_out)
 {
     if (!plan || !plan->header ||
         (plan->header->num_ops > 0 &&
@@ -376,75 +449,29 @@ static uint32_t cmsis_workspace_required(
           !plan->shape_pool)))
         return UINT32_MAX;
 
-    uint32_t max_scratch = 0;
-    uint32_t max_broadcast_channels = 0;
+    uint32_t kernel_bytes = 0;
+    uint32_t channels = 0;
     for (uint16_t i = 0; i < plan->header->num_ops; i++) {
-        const tigris_op_t *op = &plan->ops[i];
-        if (tigris_accel_pre_route(TIGRIS_ACCEL_CMSIS_NN, plan, op, i, 0) ==
-            TIGRIS_ACCEL_ROUTE_S8_REF)
-            continue;
-        const uint16_t *ins  = tigris_op_inputs(plan, op);
-        const uint16_t *outs = tigris_op_outputs(plan, op);
-        const int32_t *xs = tigris_tensor_shape(plan, &plan->tensors[ins[0]]);
-        const int32_t *ys = tigris_tensor_shape(plan, &plan->tensors[outs[0]]);
-        const tigris_quant_param_t *out_qp =
-            tigris_tensor_quant(plan, &plan->tensors[outs[0]]);
-        int32_t s = 0;
-
-        switch ((tigris_op_type_t)op->op_type) {
-        case TIGRIS_OP_CONV:
-        case TIGRIS_OP_DEPTHWISE: {
-            cmsis_nn_dims id = { .n = xs[0], .h = xs[1], .w = xs[2], .c = xs[3] };
-            cmsis_nn_dims od = { .n = ys[0], .h = ys[1], .w = ys[2], .c = ys[3] };
-            cmsis_nn_dims fd;
-            if ((tigris_op_type_t)op->op_type == TIGRIS_OP_CONV) {
-                cmsis_nn_conv_params cp;
-                cmsis_conv_setup(op, &id, &od, op->spatial.pad_top,
-                                 op->spatial.pad_left, &cp, &fd);
-                s = arm_convolve_wrapper_s8_get_buffer_size(&cp, &id, &fd, &od);
-            } else {
-                cmsis_nn_dw_conv_params dp;
-                cmsis_dw_setup(op, &id, &od, op->spatial.pad_top,
-                               op->spatial.pad_left, &dp, &fd);
-                s = arm_depthwise_conv_wrapper_s8_get_buffer_size(&dp, &id, &fd, &od);
-            }
-            /* tigris_accel_channel_quant expands a per-tensor multiplier
-             * unless it already covers every output channel. */
-            if ((!out_qp || (out_qp->num_channels == 1u && ys[3] > 1)) && ys[3] > 0 &&
-                (uint32_t)ys[3] > max_broadcast_channels)
-                max_broadcast_channels = (uint32_t)ys[3];
-            break;
-        }
-        case TIGRIS_OP_FULLY_CONN: {
-            int OC = (plan->tensors[outs[0]].ndim >= 2) ? ys[1] : ys[0];
-            const tigris_tensor_t *xt = &plan->tensors[ins[0]];
-            int N = (plan->tensors[outs[0]].ndim >= 2) ? ys[0] : 1;
-            if (N <= 0 || xt->size_bytes > (uint32_t)INT_MAX)
-                return UINT32_MAX;
-            cmsis_nn_dims fd = { .n = (int)(xt->size_bytes / (uint32_t)N),
-                                 .h = 1, .w = 1, .c = OC };
-            s = arm_fully_connected_s8_get_buffer_size(&fd);
-            break;
-        }
-        case TIGRIS_OP_AVG_POOL:
-        case TIGRIS_OP_GLOBAL_AVG:
-            s = arm_avgpool_s8_get_buffer_size(ys[2], xs[3]);
-            break;
-        default:
-            break;
-        }
-        if (s < 0)
+        uint32_t bytes = cmsis_op_scratch(plan, i, &channels);
+        if (bytes == UINT32_MAX)
             return UINT32_MAX;
-        if (s > 0 && (uint32_t)s > max_scratch)
-            max_scratch = (uint32_t)s;
+        if (bytes > kernel_bytes && slow_size == 0u)
+            kernel_bytes = bytes;
+    }
+    for (uint16_t s = 0; slow_size > 0u && s < plan->header->num_stages; s++) {
+        const tigris_stage_t *stage = &plan->stages[s];
+        const uint32_t room = tigris_stage_slow_free(stage, slow_size);
+        const uint16_t *ops = tigris_stage_ops(plan, stage);
+        for (uint16_t i = 0; i < stage->ops_count; i++) {
+            uint32_t bytes = cmsis_op_scratch(plan, ops[i], &channels);
+            if (bytes > kernel_bytes && bytes > room)
+                kernel_bytes = bytes;
+        }
     }
 
-    if (max_scratch > UINT32_MAX - 15u ||
-        max_broadcast_channels > (UINT32_MAX - 15u) / (2u * sizeof(int32_t)))
+    if (channels > (UINT32_MAX - 15u) / (2u * sizeof(int32_t)))
         return UINT32_MAX;
-    uint32_t kernel_bytes = (max_scratch + 15u) & ~15u;
-    uint32_t quant_bytes = (
-        max_broadcast_channels * 2u * sizeof(int32_t) + 15u) & ~15u;
+    uint32_t quant_bytes = (channels * 2u * sizeof(int32_t) + 15u) & ~15u;
     if (quant_bytes > UINT32_MAX - kernel_bytes)
         return UINT32_MAX;
     if (quant_bytes_out)
@@ -452,15 +479,24 @@ static uint32_t cmsis_workspace_required(
     return kernel_bytes + quant_bytes;
 }
 
-uint32_t tigris_cmsis_nn_scratch_required(const tigris_plan_t *plan)
+/* What an operator borrows: its scratch, where the reservation is smaller. */
+static uint32_t cmsis_borrow(const tigris_plan_t *plan, uint16_t index)
 {
-    return cmsis_workspace_required(plan, NULL);
+    uint32_t channels = 0;
+    uint32_t bytes = cmsis_op_scratch(plan, index, &channels);
+    return bytes > s_scratch_size ? bytes : 0u;
 }
 
-uint32_t tigris_cmsis_nn_fast_arena_required(const tigris_plan_t *plan)
+uint32_t tigris_cmsis_nn_scratch_required(const tigris_plan_t *plan)
+{
+    return cmsis_workspace_required(plan, 0u, NULL);
+}
+
+uint32_t tigris_cmsis_nn_fast_arena_required_with_slow(
+    const tigris_plan_t *plan, uint32_t slow_size)
 {
     uint32_t core = tigris_fast_arena_required(plan);
-    uint32_t scratch = tigris_cmsis_nn_scratch_required(plan);
+    uint32_t scratch = cmsis_workspace_required(plan, slow_size & ~15u, NULL);
     if (core == UINT32_MAX || scratch == UINT32_MAX)
         return UINT32_MAX;
     if (scratch == 0)
@@ -474,13 +510,15 @@ uint32_t tigris_cmsis_nn_fast_arena_required(const tigris_plan_t *plan)
     return aligned_core + scratch;
 }
 
-int tigris_cmsis_nn_prepare(const tigris_plan_t *plan, tigris_mem_t *mem)
+uint32_t tigris_cmsis_nn_fast_arena_required(const tigris_plan_t *plan)
 {
-    if (!plan || !plan->header || !mem || !mem->fast_base)
-        return -1;
+    return tigris_cmsis_nn_fast_arena_required_with_slow(plan, 0u);
+}
 
+static int cmsis_prepare(const tigris_plan_t *plan, tigris_mem_t *mem, uint32_t slow_size)
+{
     uint32_t quant_bytes = 0;
-    uint32_t want = cmsis_workspace_required(plan, &quant_bytes);
+    uint32_t want = cmsis_workspace_required(plan, slow_size, &quant_bytes);
     if (want == UINT32_MAX)
         return -1;
 
@@ -494,10 +532,10 @@ int tigris_cmsis_nn_prepare(const tigris_plan_t *plan, tigris_mem_t *mem)
         return 0;
     }
 
-    if (want == 0)                    /* no op needs scratch */
+    if (want == 0)                    /* no op needs a reservation */
         return 0;
 
-    uint32_t total_required = tigris_cmsis_nn_fast_arena_required(plan);
+    uint32_t total_required = tigris_cmsis_nn_fast_arena_required_with_slow(plan, slow_size);
     if (total_required == UINT32_MAX || mem->fast_size < total_required)
         return -1;
 
@@ -513,11 +551,36 @@ int tigris_cmsis_nn_prepare(const tigris_plan_t *plan, tigris_mem_t *mem)
     return 0;
 }
 
+int tigris_cmsis_nn_prepare(const tigris_plan_t *plan, tigris_mem_t *mem)
+{
+    if (!plan || !plan->header || !mem || !mem->fast_base)
+        return -1;
+    if (cmsis_prepare(plan, mem, 0u) != 0)
+        return -1;
+    mem->borrow = NULL;
+    return 0;
+}
+
+int tigris_cmsis_nn_prepare_with_slow(const tigris_plan_t *plan, tigris_mem_t *mem)
+{
+    if (!plan || !plan->header || !mem || !mem->fast_base)
+        return -1;
+    if (cmsis_prepare(plan, mem, tigris_mem_slow_room(mem)) != 0)
+        return -1;
+    mem->borrow = cmsis_borrow;
+    return 0;
+}
+
 int tigris_cmsis_nn_deinit(tigris_mem_t *mem)
 {
+    if (mem && s_prepared_mem != mem && mem->borrow == cmsis_borrow) {
+        mem->borrow = NULL;            /* nothing was reserved */
+        return 0;
+    }
     if (!mem || s_prepared_mem != mem)
         return -1;
     mem->fast_size = s_prepared_fast_size;
+    mem->borrow = NULL;
     s_scratch = NULL;
     s_scratch_size = 0;
     s_quant_buf = NULL;

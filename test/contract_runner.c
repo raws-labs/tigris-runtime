@@ -414,6 +414,32 @@ fail:
     return -1;
 }
 
+/* Lends an operator every slow byte its stage leaves free. */
+static uint32_t s_slow_size;
+static tigris_kernel_fn s_kernel;
+
+static uint32_t borrow_free_slow(const tigris_plan_t *plan, uint16_t op_index)
+{
+    for (uint16_t s = 0; s < plan->header->num_stages; ++s) {
+        const uint16_t *ops = tigris_stage_ops(plan, &plan->stages[s]);
+        for (uint16_t i = 0; i < plan->stages[s].ops_count; ++i)
+            if (ops[i] == op_index)
+                return tigris_stage_slow_free(&plan->stages[s], s_slow_size & ~15u) & ~15u;
+    }
+    return 0u;
+}
+
+static int overwrite_lent(const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
+                          tigris_mem_t *mem, void *user_ctx)
+{
+    if (mem->lent)
+        memset(mem->lent, 0xA5, mem->lent_size);
+    int status = s_kernel(plan, op, op_index, mem, user_ctx);
+    if (mem->lent)
+        memset(mem->lent, 0x5A, mem->lent_size);
+    return status;
+}
+
 int main(int argc, char **argv)
 {
     uint8_t *plan_data = NULL;
@@ -448,6 +474,9 @@ int main(int argc, char **argv)
     int have_slow_arena = 0;
     /* Allocate inputs in slow first, so the run copies them into fast. */
     int inputs_in_slow = 0;
+    /* Kernels work in free slow memory: CMSIS-NN in its scratch, the reference
+     * dispatch overwrites all of it around every kernel. */
+    int lend_slow = 0;
     row_source_t source = {NULL, NULL, 0};
     void *workspace = NULL;
     void *state = NULL;
@@ -480,6 +509,8 @@ int main(int argc, char **argv)
             have_slow_arena = 1;
         } else if (strcmp(argv[arg_index], "--inputs-in-slow") == 0) {
             inputs_in_slow = 1;
+        } else if (strcmp(argv[arg_index], "--lend-slow") == 0) {
+            lend_slow = 1;
         } else if (strncmp(argv[arg_index], "--dispatch=", 11) == 0) {
             if (parse_dispatch(argv[arg_index] + 11, &dispatch_kind) != 0) {
                 fprintf(stderr, "dispatch not available in this runner: %s\n",
@@ -498,7 +529,7 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: %s plan.tgrs inputs.bin outputs.bin [activation-limit] "
                 "[--no-linebuffer] [--workspace-limits=T,I,O,C,S,D] [--slow-arena=BYTES] "
-                "[--inputs-in-slow] [--dispatch=reference|cmsis-nn|esp-nn]\n",
+                "[--inputs-in-slow] [--lend-slow] [--dispatch=reference|cmsis-nn|esp-nn]\n",
                 pos_argv[0]);
         return 2;
     }
@@ -541,6 +572,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "activation limit plus reserve is unrepresentable\n");
         goto cleanup;
     }
+    if (have_slow_arena)
+        slow_size = (uint32_t)slow_arena;
     fast_size = activation_limit + overhead;
     core_size = fast_size;
     activation_size = fast_size;
@@ -549,6 +582,11 @@ int main(int argc, char **argv)
         /* The scratch goes on top of the 16-aligned core arena, as
          * tigris_cmsis_nn_fast_arena_required() sizes it. */
         backend_scratch = tigris_cmsis_nn_scratch_required(&plan);
+        if (lend_slow && backend_scratch != UINT32_MAX) {
+            backend_scratch = tigris_cmsis_nn_fast_arena_required_with_slow(&plan, slow_size);
+            backend_scratch = backend_scratch == required_size
+                ? 0u : backend_scratch - ((required_size + 15u) & ~15u);
+        }
         if (backend_scratch == UINT32_MAX || fast_size > UINT32_MAX - 15u ||
             (backend_scratch > 0u &&
              backend_scratch > UINT32_MAX - ((fast_size + 15u) & ~15u))) {
@@ -562,8 +600,6 @@ int main(int argc, char **argv)
         }
     }
 #endif
-    if (have_slow_arena)
-        slow_size = (uint32_t)slow_arena;
     /* Fast buffer layout, offsets from its base:
      *   [0, core_size)  activation region the executor allocates in, exactly
      *       the activation limit plus the reserve, as on the reference dispatch
@@ -606,10 +642,13 @@ int main(int argc, char **argv)
     if (dispatch_kind == DISPATCH_CMSIS_NN) {
         /* Preparation would accept an arena short of its requirement by at
          * most the inner guard, so the runner refuses that arena itself. */
-        uint32_t cmsis_required = tigris_cmsis_nn_fast_arena_required(&plan);
+        uint32_t cmsis_required = lend_slow
+            ? tigris_cmsis_nn_fast_arena_required_with_slow(&plan, slow_size)
+            : tigris_cmsis_nn_fast_arena_required(&plan);
         if ((activation_guard &&
              (cmsis_required == UINT32_MAX || cmsis_required > fast_size)) ||
-            tigris_cmsis_nn_prepare(&plan, &mem) != 0) {
+            (lend_slow ? tigris_cmsis_nn_prepare_with_slow(&plan, &mem)
+                       : tigris_cmsis_nn_prepare(&plan, &mem)) != 0) {
             fprintf(stderr, "CMSIS-NN preparation failed\n");
             goto cleanup;
         }
@@ -632,6 +671,12 @@ int main(int argc, char **argv)
         prepared = 1;
     }
 #endif
+    if (lend_slow && dispatch_kind == DISPATCH_REFERENCE) {
+        s_slow_size = slow_size;
+        s_kernel = dispatch;
+        dispatch = overwrite_lent;
+        mem.borrow = borrow_free_slow;
+    }
     if (load_inputs(pos_argv[2], &plan, &mem, inputs_in_slow, &source) != 0)
         goto cleanup;
     if (no_linebuffer) {

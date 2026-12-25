@@ -133,4 +133,10 @@ tigris_mem_error_t tigris_mem_spill_tile_2d(
     uint16_t tidx, void *slow_base,
     int32_t h0, int32_t h1, int32_t w0, int32_t w1);
 
+/**
+ * Slow bytes from the first aligned tensor to the last address aligned to 16,
+ * below which the executor sets borrowed memory aside.
+ */
+uint32_t tigris_mem_slow_room(const tigris_mem_t *mem);
+
 #endif /* TIGRIS_MEM_INTERNAL_H */

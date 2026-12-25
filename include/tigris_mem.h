@@ -109,6 +109,17 @@ typedef struct {
  */
 typedef int (*tigris_input_rows_fn)(void *ctx, int32_t first_row, int32_t rows, void *dst);
 
+/* Borrowed slow memory */
+
+/**
+ * Bytes of slow memory the kernel of plan->ops[op_index] works in, 0 for none.
+ *
+ * The executor sets that many bytes of slow memory aside at tigris_mem_t.lent,
+ * aligned to 16, while the operator's stage or chain runs. They hold no
+ * tensor, and a kernel may leave anything in them.
+ */
+typedef uint32_t (*tigris_borrow_fn)(const tigris_plan_t *plan, uint16_t op_index);
+
 /* Tensor alignment */
 
 /**
@@ -160,6 +171,9 @@ typedef struct {
     struct tigris_exec_stats *stats; /* active run only; NULL outside execution */
     tigris_input_rows_fn input_rows; /* source of a streamed model input, or NULL */
     void        *input_ctx;
+    tigris_borrow_fn borrow;        /* slow memory a kernel works in, or NULL */
+    uint8_t     *lent;              /* set aside for the running stage, or NULL */
+    uint32_t     lent_size;
 #ifdef TIGRIS_TRACE
     tigris_trace_fn trace_fn;
     void *trace_ctx;

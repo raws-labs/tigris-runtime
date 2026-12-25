@@ -94,6 +94,11 @@ requirement. Generated standalone CMSIS harnesses reserve 4 KiB by default,
 validate it at startup, and report the exact required total when a larger model
 needs `TIGRIS_CMSIS_NN_SCRATCH_BYTES` overridden at build time.
 
+Where both arenas lie in one SRAM, `tigris_cmsis_nn_prepare_with_slow()` takes
+the scratch of an operator from slow memory its stage leaves free, and the fast
+arena reserves only what no stage has room for.
+`tigris_cmsis_nn_fast_arena_required_with_slow()` gives the size.
+
 The compiler's cost model aligns each activation to 32 bytes. An SVE build
 auto-detects 64 and stops with `#error` unless `TIGRIS_TENSOR_ALIGN` is
 defined; a generated core header stops on any value above 32.

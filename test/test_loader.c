@@ -6562,7 +6562,7 @@ static void test_header_flags(void)
          TIGRIS_OK, "schema 12 with the reciprocal scaling loads"},
         {TIGRIS_SCHEMA_VERSION_V12, TIGRIS_FLAG_OVERWRITE_INPUTS, TIGRIS_OK,
          "schema 12 with overwritten inputs loads"},
-        {TIGRIS_SCHEMA_VERSION_V12, 0x00000010u, TIGRIS_ERR_BAD_VERSION,
+        {TIGRIS_SCHEMA_VERSION_V12, 0x00000020u, TIGRIS_ERR_BAD_VERSION,
          "schema 12 refuses an unknown flag"},
         {TIGRIS_SCHEMA_VERSION_V12, TIGRIS_FLAG_QUANTIZE_TIES_EVEN | 0x80000000u, TIGRIS_ERR_BAD_VERSION,
          "schema 12 refuses an unknown flag beside a known one"},
@@ -6575,6 +6575,37 @@ static void test_header_flags(void)
         plan_set_version(buf, cases[c].version);
         ((tigris_file_header_t *)buf)->flags = cases[c].flags;
         TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), cases[c].expected, cases[c].what);
+    }
+}
+
+/* A plan streams its model input when its first stage reads it in height
+ * bands, whatever peak the record states. */
+static void test_streamed_input_is_banded(void)
+{
+    printf("  test_streamed_input_is_banded...\n");
+    static const struct {
+        int banded;
+        tigris_error_t expected;
+        const char *what;
+    } cases[] = {
+        {1, TIGRIS_OK, "an input read in bands streams"},
+        {0, TIGRIS_ERR_TILE_BAND, "an input of a stage that runs whole does not"},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        tigris_plan_t plan;
+        uint32_t size = 0;
+        uint8_t *buf = build_lone_band_plan(2u, 0, &size);
+        TEST_ASSERT(buf != NULL, "lone band plan allocation");
+        if (!buf)
+            return;
+        TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), TIGRIS_OK, "the plan loads without the flag");
+        if (!cases[c].banded) {
+            const size_t stage_off = (size_t)((const uint8_t *)plan.stages - buf);
+            ((tigris_stage_t *)(void *)(buf + stage_off))->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
+        }
+        ((tigris_file_header_t *)buf)->flags = TIGRIS_FLAG_STREAM_INPUT;
+        TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), cases[c].expected, cases[c].what);
+        free(buf);
     }
 }
 
@@ -8043,6 +8074,7 @@ int main(void)
     test_oldest_schema_validates_operators();
     test_schemas_before_4_are_refused();
     test_header_flags();
+    test_streamed_input_is_banded();
     test_quant_param_counts_are_reconciled();
 
     printf("\nFuzz regressions:\n");

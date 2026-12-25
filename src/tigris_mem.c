@@ -91,6 +91,8 @@ tigris_mem_error_t tigris_mem_init(
     mem->slow_end      = slow_size;
     mem->slow_peak     = slow_adj;
     mem->stats         = NULL;
+    mem->input_rows    = NULL;
+    mem->input_ctx     = NULL;
 #ifdef TIGRIS_TRACE
     mem->trace_fn = NULL;
     mem->trace_ctx = NULL;

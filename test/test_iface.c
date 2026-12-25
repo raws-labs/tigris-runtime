@@ -425,6 +425,16 @@ static void test_uint8_boundary_moves_by_128(void)
     for (uint32_t i = 0; i < ti->size_bytes; i++)
         shifted &= (int32_t)in_storage[i] == (int32_t)bytes_in[i] - 128;
     TEST_ASSERT(shifted, "every input byte lands 128 lower");
+    if (ti->size_bytes >= 4u) {
+        int8_t part[2] = {0, 0};
+        TEST_ASSERT_EQ(tigris_input_convert(&fixture_plan, in_idx, bytes_in + 2, 2u, part),
+                       TIGRIS_OK, "a part of the input converts");
+        TEST_ASSERT(memcmp(part, in_storage + 2, sizeof(part)) == 0, "as the whole does");
+    }
+    TEST_ASSERT_EQ(tigris_input_convert(&fixture_plan, in_idx, bytes_in, ti->size_bytes + 1u, in_storage),
+                   TIGRIS_ERR_BAD_SIZE, "more elements than the input has are refused");
+    TEST_ASSERT_EQ(tigris_input_convert(&fixture_plan, out_idx, bytes_in, 1u, in_storage),
+                   TIGRIS_ERR_BAD_TENSOR, "an output is not converted");
 
     for (uint32_t i = 0; i < to->size_bytes; i++)
         out_storage[i] = (int8_t)((int32_t)(i * 29u % 256u) - 128);

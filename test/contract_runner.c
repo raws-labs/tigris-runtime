@@ -275,9 +275,34 @@ static int slow_requirement(
     return 0;
 }
 
+/* A streamed model input, held whole in the dtype the model declares. */
+typedef struct {
+    const tigris_plan_t *plan;
+    uint8_t *data;
+    int32_t next_row;
+} row_source_t;
+
+static int read_rows(void *ctx, int32_t first_row, int32_t rows, void *dst)
+{
+    row_source_t *source = (row_source_t *)ctx;
+    const uint16_t index = source->plan->model_inputs[0];
+    const tigris_tensor_t *tensor = &source->plan->tensors[index];
+    const uint32_t extent = (uint32_t)tigris_tensor_shape(source->plan, tensor)[1];
+    const uint32_t row_bytes = tigris_iface_bytes(source->plan, index) / extent;
+    const uint32_t row_elements = tensor->size_bytes / tigris_dtype_size(tensor->dtype) / extent;
+    if (first_row < source->next_row || rows <= 0) {
+        fprintf(stderr, "input rows asked for out of order\n");
+        return -1;
+    }
+    source->next_row = first_row + rows;
+    return tigris_input_convert(source->plan, index, source->data + (size_t)first_row * row_bytes,
+                                (uint32_t)rows * row_elements, dst) == TIGRIS_OK ? 0 : -1;
+}
+
 /* Reads the model inputs from path and reports on stderr why it could not. */
 static int load_inputs(
-    const char *path, const tigris_plan_t *plan, tigris_mem_t *mem, int in_slow)
+    const char *path, const tigris_plan_t *plan, tigris_mem_t *mem, int in_slow,
+    row_source_t *source)
 {
     FILE *file;
     int trailing;
@@ -320,6 +345,11 @@ static int load_inputs(
         if (fread(staging, 1, iface_size, file) != iface_size) {
             free(staging);
             goto layout;
+        }
+        if (tigris_plan_streams_input(plan) && !in_slow) {
+            *source = (row_source_t){plan, staging, 0};
+            tigris_input_stream(mem, read_rows, source);
+            continue;
         }
         written = tigris_input_write(plan, mem, index, staging, iface_size);
         free(staging);
@@ -418,6 +448,7 @@ int main(int argc, char **argv)
     int have_slow_arena = 0;
     /* Allocate inputs in slow first, so the run copies them into fast. */
     int inputs_in_slow = 0;
+    row_source_t source = {NULL, NULL, 0};
     void *workspace = NULL;
     void *state = NULL;
     char *pos_argv[5];
@@ -601,7 +632,7 @@ int main(int argc, char **argv)
         prepared = 1;
     }
 #endif
-    if (load_inputs(pos_argv[2], &plan, &mem, inputs_in_slow) != 0)
+    if (load_inputs(pos_argv[2], &plan, &mem, inputs_in_slow, &source) != 0)
         goto cleanup;
     if (no_linebuffer) {
         /* Force the recompute path: clear the line-buffered flag on every
@@ -714,6 +745,7 @@ cleanup:
         tigris_esp_nn_deinit();
 #endif
     (void)prepared;
+    free(source.data);
     free(state);
     free(workspace);
     free(slow_buf);

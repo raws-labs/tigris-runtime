@@ -25,6 +25,7 @@ typedef enum {
     TIGRIS_EXEC_ERR_TILE    = -5,   /**< Tiled execution error */
     TIGRIS_EXEC_ERR_WORKSPACE = -6, /**< Executor workspace unavailable/too small */
     TIGRIS_EXEC_ERR_STATE   = -7,   /**< Plan keeps state and none was given, or too little */
+    TIGRIS_EXEC_ERR_INPUT   = -8,   /**< Streamed model input has no source, or its source failed */
 } tigris_exec_error_t;
 
 /* Kernel callback */
@@ -162,6 +163,8 @@ typedef union {
  *      none, a slow buffer.
  *   3. Place every model input with tigris_input_alloc() or
  *      tigris_input_write(), or allocate it in the slow arena, and fill it.
+ *      For a plan with TIGRIS_FLAG_STREAM_INPUT, name the source of its rows
+ *      with tigris_input_stream() instead.
  *
  * A plan of schema 11 or later is refused with TIGRIS_EXEC_ERR_MEM before any
  * stage runs when the fast arena above the run's floor is smaller than

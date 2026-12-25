@@ -95,6 +95,20 @@ typedef struct {
     int32_t  transpose_block;
 } tigris_tile_ctx_t;
 
+/* Streamed input */
+
+/**
+ * Supplies `rows` rows of the model input, from row `first_row` on, into dst.
+ *
+ * The rows are packed in the dtype and layout the plan stores,
+ * size_bytes / shape[1] bytes each; tigris_input_convert() converts from the
+ * dtype the model declares. A run asks for rows in ascending order and for
+ * none twice. It leaves out rows that no band reads.
+ *
+ * @return 0, or any other value to stop the run with TIGRIS_EXEC_ERR_INPUT.
+ */
+typedef int (*tigris_input_rows_fn)(void *ctx, int32_t first_row, int32_t rows, void *dst);
+
 /* Tensor alignment */
 
 /**
@@ -144,6 +158,8 @@ typedef struct {
     uint32_t     slow_end;          /* end of the free gap slow_next lies in */
     uint32_t     slow_peak;         /* observed high-water mark for slow_used */
     struct tigris_exec_stats *stats; /* active run only; NULL outside execution */
+    tigris_input_rows_fn input_rows; /* source of a streamed model input, or NULL */
+    void        *input_ctx;
 #ifdef TIGRIS_TRACE
     tigris_trace_fn trace_fn;
     void *trace_ctx;

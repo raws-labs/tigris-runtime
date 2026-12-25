@@ -2298,7 +2298,8 @@ static tigris_error_t load_header_and_directory(tigris_load_state_t *ctx)
     if (ctx->hdr->version >= TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE &&
         (ctx->hdr->flags & ~(TIGRIS_FLAG_XIP | TIGRIS_FLAG_QUANTIZE_TIES_EVEN |
                              TIGRIS_FLAG_QUANTIZE_RECIPROCAL |
-                             TIGRIS_FLAG_OVERWRITE_INPUTS)) != 0u)
+                             TIGRIS_FLAG_OVERWRITE_INPUTS |
+                             TIGRIS_FLAG_STREAM_INPUT)) != 0u)
         return TIGRIS_ERR_BAD_VERSION;
 
     if (ctx->hdr->file_size != ctx->buf_len)
@@ -3612,6 +3613,37 @@ static int weight_overlaps_later(const tigris_plan_t *plan, const weight_reads_t
     return 0;
 }
 
+/* Whether the plan's only model input is read by its first stage or chain
+ * alone, in bands of rows, as TIGRIS_FLAG_STREAM_INPUT states. */
+static int streamed_input_valid(const tigris_plan_t *plan)
+{
+    if (plan->header->num_model_inputs != 1u || plan->header->num_stages == 0u ||
+        plan->num_subgraphs != 0u)
+        return 0;
+    const uint16_t x = plan->model_inputs[0];
+    const tigris_tensor_t *in = &plan->tensors[x];
+    const tigris_stage_t *first = &plan->stages[0];
+    if ((in->ndim != 3u && in->ndim != 4u) || (in->flags & TIGRIS_TENSOR_MODEL_OUTPUT) != 0u ||
+        first->inputs_count != 1u || tigris_stage_inputs(plan, first)[0] != x)
+        return 0;
+    const int32_t *shape = tigris_tensor_shape(plan, in);
+    if (shape[0] != 1 || shape[1] < 2)
+        return 0;
+    for (uint16_t s = 1u; s < plan->header->num_stages; s++) {
+        const uint16_t *inputs = tigris_stage_inputs(plan, &plan->stages[s]);
+        for (uint16_t i = 0u; i < plan->stages[s].inputs_count; i++)
+            if (inputs[i] == x) return 0;
+    }
+    if (first->chain_len >= 2u)
+        return 1;
+    /* The stripe bands tensors of one rank. */
+    const uint16_t *outputs = tigris_stage_outputs(plan, first);
+    for (uint16_t i = 0u; i < first->outputs_count; i++)
+        if (plan->tensors[outputs[i]].ndim != in->ndim) return 0;
+    return first->tile_plan_idx != TIGRIS_NO_TILE_PLAN &&
+           tigris_stage_band_kind(plan, first, NULL) == TIGRIS_BAND_KIND_STRIPE;
+}
+
 static tigris_error_t validate_graph_and_publish(tigris_load_state_t *ctx)
 {
     if (ctx->next_scheduled_op != ctx->hdr->num_ops)
@@ -3677,6 +3709,9 @@ static tigris_error_t validate_graph_and_publish(tigris_load_state_t *ctx)
         if (kernel_linked(&ctx->candidate, &ctx->candidate.ops[n]) == 0)
             return TIGRIS_ERR_KERNEL_DISABLED;
     }
+
+    if (tigris_plan_streams_input(&ctx->candidate) && !streamed_input_valid(&ctx->candidate))
+        return TIGRIS_ERR_TILE_BAND;
 
     if (ctx->out_required)
         *ctx->out_required = ctx->required;

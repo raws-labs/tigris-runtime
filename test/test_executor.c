@@ -3132,14 +3132,37 @@ enum {
     OVERWRITE_KEPT = 64,                                  /* bytes of a tensor the run keeps */
 };
 
+/* Supplies t0 by rows, records what the run asks for, and fails at a call. */
+typedef struct {
+    int32_t next_row, calls, fail_at;
+    int ordered;
+} row_source_t;
+
+static float banded_input(int32_t i)
+{
+    return (float)((i * 37) % 101) - 50.0f;
+}
+
+static int supply_rows(void *ctx, int32_t first_row, int32_t rows, void *dst)
+{
+    row_source_t *source = (row_source_t *)ctx;
+    source->ordered &= first_row == source->next_row && rows > 0;
+    source->next_row = first_row + rows;
+    for (int32_t i = 0; i < rows * 8; i++)
+        ((float *)dst)[i] = banded_input(first_row * 8 + i);
+    return ++source->calls == source->fail_at;
+}
+
 /* Two 3x3 max pools, t0 -> t1 -> t2, as a chain or as two stages that run
  * whole, or a pool and a Relu in one stage, banded or whole. Tensors 3 and 4
  * are model inputs and outputs, which the run keeps in slow memory. They and
  * t0 lie at offsets `at` in a pool of slow_size bytes, or t0 in `outside`
- * where that is given. */
-static tigris_exec_error_t run_overwrite(
+ * where that is given, or nowhere with TIGRIS_FLAG_STREAM_INPUT, which takes
+ * its rows from `source`. */
+static tigris_exec_error_t run_banded(
     overwrite_unit_t unit, uint32_t flags, uint32_t fast_size, uint32_t slow_size,
-    const uint32_t at[3], float *outside, float *output, tigris_exec_stats_t *stats)
+    const uint32_t at[3], float *outside, row_source_t *source, float *output,
+    tigris_exec_stats_t *stats)
 {
     static const int32_t shapes[] = {1, OVERWRITE_ROWS, 8, 1, OVERWRITE_KEPT / 4};
     _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
@@ -3211,6 +3234,8 @@ static tigris_exec_error_t run_overwrite(
     static const uint16_t placed[3] = {3, 0, 4};
     for (uint16_t i = 0; i < 3u; i++) {
         const uint16_t t = placed[i];
+        if (t == 0u && (flags & TIGRIS_FLAG_STREAM_INPUT) != 0u)
+            continue;
         const int held = t != 0u || outside == NULL;
         ptrs[t] = held ? (void *)(slow + at[i]) : (void *)outside;
         if (held) {
@@ -3220,8 +3245,10 @@ static tigris_exec_error_t run_overwrite(
         if (t != 0u)
             memset(ptrs[t], 0x30 + t, OVERWRITE_KEPT);
     }
-    for (int32_t i = 0; i < OVERWRITE_SIZE / 4; i++)
-        ((float *)ptrs[0])[i] = (float)((i * 37) % 101) - 50.0f;
+    for (int32_t i = 0; ptrs[0] != NULL && i < OVERWRITE_SIZE / 4; i++)
+        ((float *)ptrs[0])[i] = banded_input(i);
+    if (source != NULL)
+        tigris_input_stream(&mem, supply_rows, source);
 
     tigris_exec_error_t err = tigris_run_with_workspace_buffer(
         &plan, &mem, tigris_dispatch_kernel, NULL, stats, workspace, sizeof(workspace));
@@ -3235,6 +3262,48 @@ static tigris_exec_error_t run_overwrite(
             TEST_ASSERT_EQ(((const uint8_t *)ptrs[t])[i], 0x30 + t, "a kept tensor survives the run");
     }
     return err;
+}
+
+static tigris_exec_error_t run_overwrite(
+    overwrite_unit_t unit, uint32_t flags, uint32_t fast_size, uint32_t slow_size,
+    const uint32_t at[3], float *outside, float *output, tigris_exec_stats_t *stats)
+{
+    return run_banded(unit, flags, fast_size, slow_size, at, outside, NULL, output, stats);
+}
+
+/* A chain and a stripe take their input from a source, each row once and in
+ * order, and the slow pool holds the output and the kept tensors alone. */
+static void test_exec_streams_its_input(void)
+{
+    printf("  test_exec_streams_its_input...\n");
+    static const uint32_t roomy[3] = {0u, 256u, 1024u};
+    static const uint32_t at[3] = {0u, 0u, OVERWRITE_KEPT};
+    const uint32_t slow = OVERWRITE_SIZE + 2u * OVERWRITE_KEPT;
+    for (int unit = OVERWRITE_CHAIN; unit <= OVERWRITE_STRIPE; unit++) {
+        float expected[OVERWRITE_SIZE / 4], out[OVERWRITE_SIZE / 4];
+        tigris_exec_stats_t stats;
+        TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, 0u, 512u, 4096u, roomy, NULL, expected, &stats),
+                       TIGRIS_EXEC_OK, "the unit runs on a placed input");
+        for (int overwrite = 0; overwrite < 2; overwrite++) {
+            const uint32_t flags = TIGRIS_FLAG_STREAM_INPUT | (overwrite ? TIGRIS_FLAG_OVERWRITE_INPUTS : 0u);
+            row_source_t source = {0, 0, 0, 1};
+            memset(out, 0, sizeof(out));
+            TEST_ASSERT_EQ(run_banded((overwrite_unit_t)unit, flags, 512u, slow, at, NULL, &source, out, &stats),
+                           TIGRIS_EXEC_OK, "the unit runs on a streamed input");
+            TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
+            TEST_ASSERT(source.ordered && source.calls > 1, "rows come in order, in several calls");
+            TEST_ASSERT_EQ(source.next_row, OVERWRITE_ROWS, "every row is taken");
+            TEST_ASSERT(stats.slow_peak <= slow, "the input takes no slow memory");
+        }
+        row_source_t failing = {0, 0, 2, 1};
+        TEST_ASSERT_EQ(run_banded((overwrite_unit_t)unit, TIGRIS_FLAG_STREAM_INPUT, 512u, slow, at, NULL,
+                                  &failing, out, &stats),
+                       TIGRIS_EXEC_ERR_INPUT, "a source that fails ends the run");
+        TEST_ASSERT_EQ(failing.calls, 2, "it is not asked again");
+        TEST_ASSERT_EQ(run_banded((overwrite_unit_t)unit, TIGRIS_FLAG_STREAM_INPUT, 512u, slow, at, NULL,
+                                  NULL, out, &stats),
+                       TIGRIS_EXEC_ERR_INPUT, "a run without a source is refused");
+    }
 }
 
 /* With TIGRIS_FLAG_OVERWRITE_INPUTS a unit runs in its input, the tensors the
@@ -3286,7 +3355,7 @@ static void test_exec_overwrites_a_consumed_input(void)
         TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
         int kept = 1;
         for (int32_t i = 0; i < OVERWRITE_SIZE / 4; i++)
-            kept &= outside[i] == (float)((i * 37) % 101) - 50.0f;
+            kept &= outside[i] == banded_input(i);
         TEST_ASSERT(kept, "an input outside the pool keeps its bytes");
     }
 }
@@ -5014,6 +5083,7 @@ int main(void)
     test_exec_compact_slow_align();
     test_exec_overwrites_a_consumed_input();
     test_exec_operator_overwrites_its_input();
+    test_exec_streams_its_input();
     test_exec_chain_stores_an_output_ahead_of_a_window();
     test_exec_slow_pool_moves_nothing();
     test_exec_reshape_alias();

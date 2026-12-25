@@ -21,7 +21,7 @@ static void trace_observe(const tigris_trace_event_t *event, void *ctx)
     trace_observer_t *seen = ctx;
     seen->events++;
     TEST_ASSERT_EQ(event->kind >= TIGRIS_TRACE_STAGE_BEGIN &&
-                   event->kind <= TIGRIS_TRACE_COPY, 1, "trace event kind");
+                   event->kind <= TIGRIS_TRACE_INPUT, 1, "trace event kind");
     TEST_ASSERT_EQ(event->fast_used, seen->mem->fast_used, "trace fast occupancy");
     TEST_ASSERT_EQ(event->slow_used, seen->mem->slow_used, "trace slow occupancy");
     if (event->fast_used > seen->fast_peak) seen->fast_peak = event->fast_used;
@@ -64,7 +64,7 @@ static void trace_observe(const tigris_trace_event_t *event, void *ctx)
     }
     if (event->kind == TIGRIS_TRACE_ALLOC || event->kind == TIGRIS_TRACE_LOAD ||
         event->kind == TIGRIS_TRACE_SPILL || event->kind == TIGRIS_TRACE_MOVE ||
-        event->kind == TIGRIS_TRACE_WEIGHTS) {
+        event->kind == TIGRIS_TRACE_WEIGHTS || event->kind == TIGRIS_TRACE_INPUT) {
         uint32_t capacity = event->pool == TIGRIS_TRACE_POOL_FAST
             ? seen->mem->fast_size : seen->mem->slow_size;
         TEST_ASSERT_EQ(event->offset <= capacity &&

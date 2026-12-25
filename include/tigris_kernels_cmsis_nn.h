@@ -91,6 +91,30 @@ uint32_t tigris_cmsis_nn_fast_arena_required(const tigris_plan_t *plan);
 int tigris_cmsis_nn_prepare(const tigris_plan_t *plan, tigris_mem_t *mem);
 
 /**
+ * tigris_cmsis_nn_fast_arena_required() for tigris_cmsis_nn_prepare_with_slow()
+ * and a slow buffer of slow_size bytes, aligned to 16.
+ */
+uint32_t tigris_cmsis_nn_fast_arena_required_with_slow(
+    const tigris_plan_t *plan, uint32_t slow_size);
+
+/**
+ * tigris_cmsis_nn_prepare() for a slow buffer as fast as the fast arena, for
+ * example two arenas in one SRAM.
+ *
+ * An operator whose stage leaves enough slow memory free takes its scratch
+ * from there while that stage runs, and the fast arena reserves only what the
+ * others need. In external memory such scratch would slow the kernels down;
+ * use tigris_cmsis_nn_prepare() there.
+ *
+ * @param plan  Loaded plan. One that does not state the slow memory of its
+ *              stages reserves as tigris_cmsis_nn_prepare() does.
+ * @param mem   Memory manager, with its slow buffer.
+ * @return 0 on success, -1 if mem/plan is NULL or the arena is smaller than
+ *         tigris_cmsis_nn_fast_arena_required_with_slow().
+ */
+int tigris_cmsis_nn_prepare_with_slow(const tigris_plan_t *plan, tigris_mem_t *mem);
+
+/**
  * Release the CMSIS-NN scratch reservation and restore the original fast-arena
  * size. Call only while no inference is using the memory manager.
  *

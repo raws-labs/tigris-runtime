@@ -483,6 +483,71 @@ static TIGRIS_NOINLINE void make_slow_room(tigris_mem_t *mem, const tigris_plan_
     }
 }
 
+uint32_t tigris_mem_slow_room(const tigris_mem_t *mem)
+{
+    const uintptr_t base = (uintptr_t)mem->slow_base;
+    const uintptr_t start = base + slow_start(mem);
+    const uintptr_t end = (base + mem->slow_size) & ~(uintptr_t)15u;
+    return end > start ? (uint32_t)(end - start) : 0u;
+}
+
+/* Take the slow memory the kernels of `count` stages borrow off the end of the
+ * pool; end_loan gives it back. Runs between stages, as open_slow_gap does. */
+static TIGRIS_NOINLINE int lend_slow(tigris_mem_t *mem, const tigris_plan_t *plan,
+                                     const tigris_stage_t *stages, uint16_t count)
+{
+    uint32_t need = 0u;
+    for (uint16_t s = 0; s < count; s++) {
+        const uint16_t *ops = tigris_stage_ops(plan, &stages[s]);
+        for (uint16_t i = 0; i < stages[s].ops_count; i++) {
+            uint32_t bytes = mem->borrow(plan, ops[i]);
+            if (bytes > need)
+                need = bytes;
+        }
+    }
+    if (need == 0u)
+        return 1;
+    const uint32_t room = tigris_mem_slow_room(mem);
+    if (need > room)
+        return 0;
+    need = (need + 15u) & ~15u;
+    if (need > room)
+        return 0;
+
+    const uint32_t size = mem->slow_size;
+    const uintptr_t base = (uintptr_t)mem->slow_base;
+    const uint32_t kept = slow_start(mem) + room - need;
+    uint32_t end = 0u;
+    for (uint16_t t = 0; t < mem->num_tensors; t++) {
+        const uintptr_t p = (uintptr_t)mem->tensor_ptrs[t];
+        if (p >= base && p - base < size) {
+            uint32_t past = (uint32_t)(p - base) + TILE_ALIGN_UP(plan->tensors[t].size_bytes);
+            if (past > end)
+                end = past;
+        }
+    }
+    if (end > kept) {
+        if (mem->stats) mem->stats->compactions++;
+        if (compact_pool(mem, plan, mem->slow_base, slow_start(mem), size) > kept)
+            return 0;
+    }
+    mem->lent = mem->slow_base + kept;
+    mem->lent_size = size - kept;
+    mem->slow_size = kept;
+    open_slow_gap(mem, plan);
+    return 1;
+}
+
+static void end_loan(tigris_mem_t *mem, const tigris_plan_t *plan)
+{
+    if (mem->lent == NULL)
+        return;
+    mem->slow_size += mem->lent_size;
+    mem->lent = NULL;
+    mem->lent_size = 0u;
+    open_slow_gap(mem, plan);
+}
+
 /* The slow bytes that placing those of `tensors` without a buffer takes. */
 static uint32_t unplaced_bytes(const tigris_mem_t *mem, const tigris_plan_t *plan,
                                const uint16_t *tensors, uint16_t count)
@@ -4716,13 +4781,19 @@ tigris_exec_error_t tigris_run_with_state(
             continue;
         }
 
+        const int chain = stage->chain_len >= 2 && stage->chain_id == s;
+        if (mem->borrow != NULL && !lend_slow(mem, plan, stage, chain ? stage->chain_len : 1u)) {
+            result = TIGRIS_EXEC_ERR_MEM;
+            goto restore_fast_arena;
+        }
+
         /* Per-stage weight decompression (skip for chain heads) */
         tigris_plan_t stage_plan;
         const tigris_plan_t *run_plan = plan;
 
         /* A chain runs from its head; any other stage on the path its band
          * kind, its record and the arena decide. */
-        if (stage->chain_len >= 2 && stage->chain_id == s) {
+        if (chain) {
             /* First stage of a chain - execute entire chain, which stores the last one's outputs */
             tigris_exec_error_t err = exec_chain_tiled(
                 run_plan, s, stage->chain_len, mem, kernel, user_ctx,
@@ -4827,6 +4898,7 @@ tigris_exec_error_t tigris_run_with_state(
             }
         }
 
+        end_loan(mem, plan);
         /* Free dead tensors from slow */
         free_dead_tensors(plan, mem, last_consumer, flow[1], s);
 
@@ -4870,6 +4942,7 @@ tigris_exec_error_t tigris_run_with_state(
     }
 
 restore_fast_arena:
+    end_loan(mem, plan);
     if (stats) stats->slow_peak = mem->slow_peak;
     mem->stats = NULL;
     drop_free_fast_pointers(plan, mem, run_floor, 0,

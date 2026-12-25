@@ -4757,11 +4757,39 @@ static int increment_kernel(const tigris_plan_t *plan, const tigris_op_t *op,
     return 0;
 }
 
-/* A line of stages in a slow arena of two tensors: each output takes the end
- * its input's input left, so no tensor ever moves. */
-static void test_exec_slow_pool_moves_nothing(void)
+/* Operator 3 borrows 64 bytes. */
+static uint32_t borrow_in_stage_3(const tigris_plan_t *plan, uint16_t op_index)
 {
-    printf("  test_exec_slow_pool_moves_nothing...\n");
+    (void)plan;
+    return op_index == 3u ? 64u : 0u;
+}
+
+static uint32_t borrow_too_much(const tigris_plan_t *plan, uint16_t op_index)
+{
+    (void)plan;
+    (void)op_index;
+    return UINT32_MAX;
+}
+
+/* Overwrites what it was lent before it reads, and counts the loans in ctx. */
+static int borrowing_kernel(const tigris_plan_t *plan, const tigris_op_t *op,
+                            uint16_t op_idx, tigris_mem_t *mem, void *user_ctx)
+{
+    if ((mem->lent != NULL) != (op_idx == 3u) || (mem->lent && mem->lent_size < 64u) ||
+        ((uintptr_t)mem->lent & 15u) != 0u)
+        return -1;
+    if (mem->lent) {
+        ++*(int *)user_ctx;
+        memset(mem->lent, 0xA5, mem->lent_size);
+    }
+    return increment_kernel(plan, op, op_idx, mem, NULL);
+}
+
+/* Runs a line of six stages over 64-byte tensors; every stage holds two of them
+ * in slow memory. Returns the run's result and the last output byte. */
+static tigris_exec_error_t run_line(tigris_kernel_fn kernel, void *ctx, tigris_borrow_fn borrow,
+                                    uint32_t slow_size, tigris_exec_stats_t *stats, uint8_t *last)
+{
     enum { STAGES = 6 };
     static const uint16_t indices[] = {0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5};
     tigris_file_header_t header;
@@ -4807,21 +4835,54 @@ static void test_exec_slow_pool_moves_nothing(void)
 
     void *ptrs[STAGES + 1];
     _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[128];
+    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(STAGES + 1, 1, 1, 0, 0, 0)];
     tigris_mem_t mem;
-    tigris_exec_stats_t stats;
-    TEST_ASSERT_EQ(tigris_mem_init(&mem, ptrs, STAGES + 1, fast, sizeof(fast), slow, sizeof(slow)),
+    TEST_ASSERT_EQ(tigris_mem_init(&mem, ptrs, STAGES + 1, fast, sizeof(fast), slow, slow_size),
                    TIGRIS_MEM_OK, "memory");
+    mem.borrow = borrow;
     TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 0, 64), TIGRIS_MEM_OK, "input");
     memset(ptrs[0], 0x10, 64);
-    TEST_ASSERT_EQ(tigris_run_with_workspace_buffer(&plan, &mem, increment_kernel, NULL, &stats,
-                                                    workspace, sizeof(workspace)),
+    tigris_exec_error_t err = tigris_run_with_workspace_buffer(&plan, &mem, kernel, ctx, stats,
+                                                               workspace, sizeof(workspace));
+    TEST_ASSERT(mem.lent == NULL && mem.lent_size == 0u && mem.slow_size == slow_size,
+                "the run leaves the slow arena whole");
+    *last = ptrs[STAGES] != NULL ? ((uint8_t *)ptrs[STAGES])[63] : 0u;
+    return err;
+}
+
+/* In a slow arena of two tensors each output takes the end its input's input
+ * left, so no tensor ever moves. */
+static void test_exec_slow_pool_moves_nothing(void)
+{
+    printf("  test_exec_slow_pool_moves_nothing...\n");
+    tigris_exec_stats_t stats;
+    uint8_t last;
+    TEST_ASSERT_EQ(run_line(increment_kernel, NULL, NULL, 128, &stats, &last),
                    TIGRIS_EXEC_OK, "a slow arena of two tensors is enough");
     TEST_ASSERT_EQ(stats.compactions, 0u, "no slow tensor moves");
     TEST_ASSERT_EQ(stats.slow_peak, 128u, "the peak is what the tensors hold");
-    TEST_ASSERT(ptrs[STAGES] != NULL && ((uint8_t *)ptrs[STAGES])[63] == 0x10 + STAGES,
-                "every stage read what the one before wrote");
+    TEST_ASSERT(last == 0x16, "every stage read what the one before wrote");
+}
+
+/* A kernel overwrites slow memory it was lent while its stage runs. */
+static void test_exec_lends_slow_memory(void)
+{
+    printf("  test_exec_lends_slow_memory...\n");
+    tigris_exec_stats_t stats;
+    uint8_t last;
+    int loans = 0;
+    TEST_ASSERT_EQ(run_line(borrowing_kernel, &loans, borrow_in_stage_3, 192, &stats, &last),
+                   TIGRIS_EXEC_OK, "two tensors and the loan fit");
+    TEST_ASSERT(loans == 1 && last == 0x16, "the loan holds no tensor");
+    TEST_ASSERT_EQ(stats.compactions, 1u, "the tensor at the end made room for the loan");
+    TEST_ASSERT_EQ(stats.slow_peak, 128u, "the peak counts tensors, not the loan");
+    TEST_ASSERT_EQ(run_line(borrowing_kernel, &loans, borrow_in_stage_3, 176, &stats, &last),
+                   TIGRIS_EXEC_ERR_MEM, "16 bytes short");
+    TEST_ASSERT_EQ(stats.stages_normal, 3u, "refused in the stage that borrows");
+    TEST_ASSERT_EQ(run_line(borrowing_kernel, &loans, borrow_too_much, 192, &stats, &last),
+                   TIGRIS_EXEC_ERR_MEM, "no loan past the arena");
+    TEST_ASSERT_EQ(stats.stages_normal, 0u, "refused in the first stage");
 }
 
 /* Each op's input and output are live together and make the 256 B peak, as in
@@ -5086,6 +5147,7 @@ int main(void)
     test_exec_streams_its_input();
     test_exec_chain_stores_an_output_ahead_of_a_window();
     test_exec_slow_pool_moves_nothing();
+    test_exec_lends_slow_memory();
     test_exec_reshape_alias();
     test_exec_reshape_group_lifetime();
     test_exec_dispatch_counts_aligned_tensors();

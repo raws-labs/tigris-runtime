@@ -220,6 +220,10 @@ static inline uint32_t tigris_dtype_size(uint8_t dtype)
 /* A stage may write its output over inputs nothing reads again, model inputs
  * included: the caller places every model input again before each run. */
 #define TIGRIS_FLAG_OVERWRITE_INPUTS 0x00000008u
+/* The plan has one model input, and its first stage or chain, the only reader,
+ * takes it in bands of rows. The plan's slow memory leaves that input out: the
+ * caller supplies the rows during the run, see tigris_input_stream(). */
+#define TIGRIS_FLAG_STREAM_INPUT 0x00000010u
 
 /* Fused activation types */
 #define TIGRIS_ACT_NONE   0
@@ -999,6 +1003,13 @@ static inline tigris_tile_plan_v10_t tigris_stage_tiles(
  * @param plan  Loaded plan.
  * @return Null-terminated model name string.
  */
+/** Whether the plan takes its model input row by row (TIGRIS_FLAG_STREAM_INPUT). */
+static inline int tigris_plan_streams_input(const tigris_plan_t *plan)
+{
+    return plan->header->version >= TIGRIS_SCHEMA_VERSION_V12 &&
+           (plan->header->flags & TIGRIS_FLAG_STREAM_INPUT) != 0u;
+}
+
 static inline const char *tigris_model_name(const tigris_plan_t *plan)
 {
     return plan->strings + plan->header->model_name_str;

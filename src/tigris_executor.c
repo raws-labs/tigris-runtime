@@ -1734,6 +1734,51 @@ static int stage_axis1_fast_bytes(
     return 1;
 }
 
+/* Load rows [start, end) of a stage input into a band in fast memory, from its
+ * buffer `base`. A streamed model input has none: its band is the stage's only
+ * one and lies at the same place on every tile, so the rows it shares with the
+ * last tile, [*held_start, *held_end), move to its front and the caller
+ * supplies the others. */
+static TIGRIS_NOINLINE tigris_exec_error_t load_band(
+    const tigris_plan_t *plan, tigris_mem_t *mem, uint16_t tidx, void *base,
+    int32_t start, int32_t end, int32_t *held_start, int32_t *held_end)
+{
+    mem->tensor_ptrs[tidx] = base;
+    if (base != NULL || !tigris_plan_streams_input(plan) || tidx != plan->model_inputs[0])
+        return tigris_mem_load_tile(mem, plan, tidx, start, end) == TIGRIS_MEM_OK
+            ? TIGRIS_EXEC_OK : TIGRIS_EXEC_ERR_MEM;
+    if (mem->input_rows == NULL)
+        return TIGRIS_EXEC_ERR_INPUT;
+    const tigris_tensor_t *tensor = &plan->tensors[tidx];
+    const int32_t extent = tigris_tensor_shape(plan, tensor)[1];
+    const uint32_t row_bytes = tensor->size_bytes / (uint32_t)extent;
+    if (start < *held_start || end < *held_end || end <= start || end > extent)
+        return TIGRIS_EXEC_ERR_TILE;
+    if (tigris_mem_alloc_fast(mem, tidx, (uint32_t)(end - start) * row_bytes) != TIGRIS_MEM_OK)
+        return TIGRIS_EXEC_ERR_MEM;
+    uint8_t *band = (uint8_t *)mem->tensor_ptrs[tidx];
+    const int32_t kept = *held_end > start ? *held_end - start : 0;
+    if (kept > 0 && start > *held_start) {
+        const uint32_t from = (uint32_t)(start - *held_start) * row_bytes;
+        memmove(band, band + from, (size_t)kept * row_bytes);
+        TIGRIS_TRACE_EMIT(mem, TIGRIS_TRACE_MOVE, TIGRIS_TRACE_POOL_FAST, tidx,
+            TIGRIS_TRACE_NONE_U16, TIGRIS_TRACE_OFFSET(band, mem->fast_base),
+            TIGRIS_TRACE_OFFSET(band, mem->fast_base) + from, (uint32_t)kept * row_bytes,
+            start, start + kept, -1, -1);
+    }
+    *held_start = start;
+    *held_end = end;
+    if (start + kept < end) {
+        uint8_t *dst = band + (size_t)kept * row_bytes;
+        if (mem->input_rows(mem->input_ctx, start + kept, end - start - kept, dst) != 0)
+            return TIGRIS_EXEC_ERR_INPUT;
+        TIGRIS_TRACE_EMIT(mem, TIGRIS_TRACE_INPUT, TIGRIS_TRACE_POOL_FAST, tidx,
+            TIGRIS_TRACE_NONE_U16, TIGRIS_TRACE_OFFSET(dst, mem->fast_base), 0u,
+            (uint32_t)(end - start - kept) * row_bytes, start + kept, end, -1, -1);
+    }
+    return TIGRIS_EXEC_OK;
+}
+
 /* Output rows per band of a height stripe. From schema 11 the record states
  * the band, and a band whose working set exceeds the stage's fast capacity
  * fails closed; older plans take the largest band that fits. */
@@ -1836,10 +1881,13 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_tiled(
     for (uint16_t i = 0; i < stage->outputs_count; i++)
         out_slow_bases[i] = mem->tensor_ptrs[sout[i]];
 
-    /* 2. Save slow ptrs for stage inputs */
+    /* 2. Save slow ptrs for stage inputs; no band holds rows of one yet. */
     void **in_slow_bases = workspace->input_ptrs;
-    for (uint16_t i = 0; i < stage->inputs_count; i++)
+    for (uint16_t i = 0; i < stage->inputs_count; i++) {
         in_slow_bases[i] = mem->tensor_ptrs[sin[i]];
+        workspace->out_gs[sin[i]] = 0;
+        workspace->out_ge[sin[i]] = 0;
+    }
 
     /* (Spatial op + image dims computed up front, above.) */
 
@@ -1906,12 +1954,11 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_tiled(
             const tigris_tensor_t *in_tensor = &plan->tensors[tidx];
             int broadcast = in_tensor->ndim == 4u && full_in_h > 1 &&
                             tigris_tensor_shape(plan, in_tensor)[1] == 1;
-            mem->tensor_ptrs[tidx] = in_slow_bases[i]; /* restore before load */
-            tigris_mem_error_t merr = tigris_mem_load_tile(
-                mem, plan, tidx, broadcast ? 0 : in_start,
-                broadcast ? 1 : in_end);
-            if (merr != TIGRIS_MEM_OK)
-                return TIGRIS_EXEC_ERR_MEM;
+            tigris_exec_error_t loaded = load_band(
+                plan, mem, tidx, in_slow_bases[i], broadcast ? 0 : in_start,
+                broadcast ? 1 : in_end, &workspace->out_gs[tidx], &workspace->out_ge[tidx]);
+            if (loaded != TIGRIS_EXEC_OK)
+                return loaded;
         }
 
         /* e. EXECUTE: track the data height/width flowing through the stage. It
@@ -4223,12 +4270,11 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_chain_tiled(
         /* c. Load first stage's input tile from slow -> fast */
         for (uint16_t i = 0; i < first_stage->inputs_count; i++) {
             uint16_t tidx = first_sin[i];
-            mem->tensor_ptrs[tidx] = in_slow_bases[i];
-            tigris_mem_error_t merr = tigris_mem_load_tile(
-                mem, plan, tidx, in_starts[0], in_ends[0]);
-            if (merr != TIGRIS_MEM_OK) {
+            err = load_band(plan, mem, tidx, in_slow_bases[i], in_starts[0], in_ends[0],
+                            &workspace->out_gs[tidx], &workspace->out_ge[tidx]);
+            if (err != TIGRIS_EXEC_OK) {
                 CHAIN_DBG_MEM(mem);
-                return TIGRIS_EXEC_ERR_MEM;
+                return err;
             }
             workspace->out_gs[tidx] = in_starts[0];
             workspace->out_ge[tidx] = in_ends[0];
@@ -4430,10 +4476,13 @@ static TIGRIS_NOINLINE tigris_exec_error_t route_stage(
      * their own terms, outside the stripe contract. */
     int own_band = kind == TIGRIS_BAND_KIND_ROWS || kind == TIGRIS_BAND_KIND_TRANSPOSE ||
                    kind == TIGRIS_BAND_KIND_BY_INPUT;
+    /* A streamed input has no buffer to run whole on, and whether the stage
+     * would fit depends on this build's tensor alignment. */
+    int streamed = tigris_plan_streams_input(plan) && stage == plan->stages;
     /* A stage that reads its inputs in place runs whole. */
     int needs_tiling = !io_in_fast &&
         (common_tile_rank || kind == TIGRIS_BAND_KIND_ROWS || kind == TIGRIS_BAND_KIND_TRANSPOSE) &&
-        total_io > stage_dispatch_capacity(plan, stage, mem);
+        (streamed || total_io > stage_dispatch_capacity(plan, stage, mem));
     /* A stage the stripe or the HW tile cannot band runs whole without a
      * tile record; the loader refuses one with a record by the same check.
      * Every use below also requires needs_tiling, so a stage that fits skips
@@ -4875,6 +4924,7 @@ const char *tigris_exec_error_str(tigris_exec_error_t err)
         case TIGRIS_EXEC_ERR_TILE:       return "tiled execution error";
         case TIGRIS_EXEC_ERR_WORKSPACE:  return "executor workspace unavailable";
         case TIGRIS_EXEC_ERR_STATE:      return "state buffer missing or too small";
+        case TIGRIS_EXEC_ERR_INPUT:      return "no source for the streamed input, or it failed";
         default:                         return "unknown error";
     }
 }

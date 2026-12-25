@@ -202,6 +202,47 @@ tigris_error_t tigris_input_alloc(
     return err;
 }
 
+static tigris_error_t convert_input(
+    const tigris_plan_t *plan, const tigris_tensor_t *tensor,
+    const tigris_quant_param_t *quant, const void *src, uint32_t count, void *dst)
+{
+    if (tensor->dtype == TIGRIS_DTYPE_BOOL) {
+        const uint8_t *values = (const uint8_t *)src;
+        for (uint32_t i = 0u; i < count; i++)
+            if (values[i] > 1u) return TIGRIS_ERR_BAD_INTERFACE;
+    }
+    if (tigris_tensor_declared_dtype(tensor) == tensor->dtype) {
+        if (dst != src)
+            memcpy(dst, src, (size_t)count * tigris_dtype_size(tensor->dtype));
+        return TIGRIS_OK;
+    }
+
+    if (tensor->dtype == TIGRIS_DTYPE_INT32) {
+        const int64_t *wide = (const int64_t *)src;
+        int32_t *indices = (int32_t *)dst;
+        for (uint32_t i = 0u; i < count; i++) {
+            int64_t value = wide[i];
+            if (value < INT32_MIN || value > INT32_MAX) return TIGRIS_ERR_BAD_INTERFACE;
+            indices[i] = (int32_t)value;
+        }
+        return TIGRIS_OK;
+    }
+
+    if (tigris_tensor_declared_dtype(tensor) == TIGRIS_DTYPE_UINT8) {
+        const uint8_t *u = (const uint8_t *)src;
+        int8_t *s = (int8_t *)dst;
+        for (uint32_t i = 0u; i < count; i++)
+            s[i] = (int8_t)((int32_t)u[i] - 128);
+        return TIGRIS_OK;
+    }
+
+    const float *in = (const float *)src;
+    int8_t *out = (int8_t *)dst;
+    for (uint32_t i = 0u; i < count; i++)
+        out[i] = tigris_plan_quantize_value(plan, in[i], quant);
+    return TIGRIS_OK;
+}
+
 tigris_error_t tigris_input_write(
     const tigris_plan_t *plan, tigris_mem_t *mem, uint16_t tensor_idx,
     const void *src, uint32_t src_bytes)
@@ -221,42 +262,35 @@ tigris_error_t tigris_input_write(
     err = tigris_input_alloc(plan, mem, tensor_idx);
     if (err != TIGRIS_OK)
         return err;
-    void *dst = mem->tensor_ptrs[tensor_idx];
+    return convert_input(plan, tensor, quant, src, elements, mem->tensor_ptrs[tensor_idx]);
+}
 
-    if (tensor->dtype == TIGRIS_DTYPE_BOOL) {
-        const uint8_t *values = (const uint8_t *)src;
-        for (uint32_t i = 0u; i < elements; i++)
-            if (values[i] > 1u) return TIGRIS_ERR_BAD_INTERFACE;
-    }
-    if (tigris_tensor_declared_dtype(tensor) == tensor->dtype) {
-        memcpy(dst, src, src_bytes);
-        return TIGRIS_OK;
-    }
+tigris_error_t tigris_input_convert(
+    const tigris_plan_t *plan, uint16_t tensor_idx,
+    const void *src, uint32_t count, void *dst)
+{
+    if (!src || !dst)
+        return TIGRIS_ERR_NULL;
 
-    if (tensor->dtype == TIGRIS_DTYPE_INT32) {
-        const int64_t *wide = (const int64_t *)src;
-        int32_t *indices = (int32_t *)dst;
-        for (uint32_t i = 0u; i < elements; i++) {
-            int64_t value = wide[i];
-            if (value < INT32_MIN || value > INT32_MAX) return TIGRIS_ERR_BAD_INTERFACE;
-            indices[i] = (int32_t)value;
-        }
-        return TIGRIS_OK;
-    }
+    const tigris_tensor_t *tensor = NULL;
+    const tigris_quant_param_t *quant = NULL;
+    uint32_t elements = 0u;
+    tigris_error_t err = resolve(
+        plan, tensor_idx, TIGRIS_TENSOR_MODEL_INPUT, tigris_iface_bytes(plan, tensor_idx),
+        &tensor, &elements, &quant);
+    if (err != TIGRIS_OK)
+        return err;
+    if (count > elements)
+        return TIGRIS_ERR_BAD_SIZE;
+    return convert_input(plan, tensor, quant, src, count, dst);
+}
 
-    if (tigris_tensor_declared_dtype(tensor) == TIGRIS_DTYPE_UINT8) {
-        const uint8_t *u = (const uint8_t *)src;
-        int8_t *s = (int8_t *)dst;
-        for (uint32_t i = 0u; i < elements; i++)
-            s[i] = (int8_t)((int32_t)u[i] - 128);
-        return TIGRIS_OK;
+void tigris_input_stream(tigris_mem_t *mem, tigris_input_rows_fn rows, void *ctx)
+{
+    if (mem != NULL) {
+        mem->input_rows = rows;
+        mem->input_ctx = ctx;
     }
-
-    const float *in = (const float *)src;
-    int8_t *out = (int8_t *)dst;
-    for (uint32_t i = 0u; i < elements; i++)
-        out[i] = tigris_plan_quantize_value(plan, in[i], quant);
-    return TIGRIS_OK;
 }
 
 tigris_error_t tigris_output_read(

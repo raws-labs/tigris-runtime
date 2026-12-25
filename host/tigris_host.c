@@ -238,6 +238,24 @@ int32_t tigris_host_tensor_dim(const tigris_host_t *host, int output, uint32_t i
     return tensor && axis < tensor->ndim ? tigris_tensor_shape(&host->plan, tensor)[axis] : 0;
 }
 
+/* The rows of a streamed input, from the caller's whole array. */
+typedef struct {
+    const tigris_plan_t *plan;
+    const uint8_t *data;
+} row_source_t;
+
+static int read_rows(void *ctx, int32_t first_row, int32_t rows, void *dst)
+{
+    const row_source_t *source = (const row_source_t *)ctx;
+    const uint16_t index = source->plan->model_inputs[0];
+    const tigris_tensor_t *tensor = &source->plan->tensors[index];
+    const uint32_t extent = (uint32_t)tigris_tensor_shape(source->plan, tensor)[1];
+    const uint32_t row_bytes = tigris_iface_bytes(source->plan, index) / extent;
+    const uint32_t row_elements = tensor->size_bytes / tigris_dtype_size(tensor->dtype) / extent;
+    return tigris_input_convert(source->plan, index, source->data + (size_t)first_row * row_bytes,
+                                (uint32_t)rows * row_elements, dst) != TIGRIS_OK;
+}
+
 const char *tigris_host_run(
     tigris_host_t *host,
     const void *const *inputs, const uint32_t *input_sizes, uint32_t input_count,
@@ -262,7 +280,11 @@ const char *tigris_host_run(
         return "Host arena reset failed";
     host->trace_count = 0u;
     tigris_mem_set_trace(&host->mem, host->trace ? record_event : NULL, host);
-    for (uint32_t i = 0; i < input_count; ++i) {
+    row_source_t source = {&host->plan, (const uint8_t *)inputs[0]};
+    const int streams = tigris_plan_streams_input(&host->plan);
+    if (streams)
+        tigris_input_stream(&host->mem, read_rows, &source);
+    for (uint32_t i = 0; i < input_count && !streams; ++i) {
         uint16_t index = host->plan.model_inputs[i];
         tigris_error_t written =
             tigris_input_write(&host->plan, &host->mem, index, inputs[i], input_sizes[i]);
@@ -272,6 +294,7 @@ const char *tigris_host_run(
     executed = tigris_run_with_state(&host->plan, &host->mem, host->dispatch, NULL, &host->stats,
                                      host->workspace, host->workspace_size,
                                      host->state, host->state_size);
+    tigris_input_stream(&host->mem, NULL, NULL);
     if (executed != TIGRIS_EXEC_OK)
         return tigris_exec_error_str(executed);
     for (uint32_t i = 0; i < output_count; ++i) {

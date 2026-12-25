@@ -14,7 +14,8 @@ typedef enum {
     TIGRIS_TRACE_MOVE        = 8, /* compaction or roll: tensor, pool, src_offset, offset, bytes */
     TIGRIS_TRACE_WEIGHTS     = 9, /* weight block into fast: bytes, offset, src bytes in src_offset */
     TIGRIS_TRACE_OP          = 10,/* kernel call: op index, stage */
-    TIGRIS_TRACE_COPY        = 11 /* state or control-flow copy: tensor, pool, bytes */
+    TIGRIS_TRACE_COPY        = 11,/* state or control-flow copy: tensor, pool, bytes */
+    TIGRIS_TRACE_INPUT       = 12 /* caller -> fast, streamed input: tensor, offset, bytes, rows */
 } tigris_trace_kind_t;
 
 typedef enum {

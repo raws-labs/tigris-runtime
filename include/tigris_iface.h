@@ -83,6 +83,36 @@ tigris_error_t tigris_input_write(
     const void *src, uint32_t src_bytes);
 
 /**
+ * Convert elements of a model input from the dtype the model declares to the
+ * one the plan stores, as tigris_input_write() does for the whole tensor.
+ *
+ * @param plan        Loaded plan.
+ * @param tensor_idx  Index of a model input tensor.
+ * @param src         count elements in the declared dtype.
+ * @param count       Number of elements.
+ * @param dst         Receives count elements in the stored dtype. May equal
+ *                    src where both dtypes have the same size.
+ * @return TIGRIS_OK, or a negative error code.
+ */
+tigris_error_t tigris_input_convert(
+    const tigris_plan_t *plan, uint16_t tensor_idx,
+    const void *src, uint32_t count, void *dst);
+
+/**
+ * Take the model input of a plan with TIGRIS_FLAG_STREAM_INPUT row by row.
+ *
+ * Call it after tigris_mem_init(), which clears the source, instead of placing
+ * the input. Every run then calls rows() while it reads the input, from the
+ * thread of the run. An input that has a buffer is read there instead, which
+ * takes slow memory the plan does not count.
+ *
+ * @param mem   Memory manager.
+ * @param rows  Source of the input's rows, or NULL for none.
+ * @param ctx   Passed to rows().
+ */
+void tigris_input_stream(tigris_mem_t *mem, tigris_input_rows_fn rows, void *ctx);
+
+/**
  * Convert a model output tensor into the caller's buffer.
  *
  * @param plan        Loaded plan.

@@ -3734,6 +3734,36 @@ static void chain_heights(executor_workspace_impl_t *workspace,
     }
 }
 
+/* The input whose band operator j of member c computes in place: a LeakyRelu
+ * over the output of the operator before it, which nothing else reads. */
+static uint16_t chain_in_place(const tigris_plan_t *plan, const executor_workspace_impl_t *workspace,
+                               uint16_t num_chain, uint16_t c, uint16_t j)
+{
+    const tigris_stage_t *const *stages = workspace->stages;
+    const tigris_op_t *op = &plan->ops[tigris_stage_ops(plan, stages[c])[j]];
+    if (op->op_type != TIGRIS_OP_LEAKY_RELU || (c == 0u && j == 0u))
+        return UINT16_MAX;
+    const tigris_stage_t *from = j > 0u ? stages[c] : stages[c - 1u];
+    const tigris_op_t *before =
+        &plan->ops[tigris_stage_ops(plan, from)[(j > 0u ? j : from->ops_count) - 1u]];
+    const uint16_t x = tigris_op_inputs(plan, op)[0];
+    if (before->num_outputs != 1u || tigris_op_outputs(plan, before)[0] != x ||
+        plan->tensors[x].size_bytes != plan->tensors[tigris_op_outputs(plan, op)[0]].size_bytes)
+        return UINT16_MAX;
+    const tigris_stage_t *last = stages[num_chain - 1u];
+    if (lists_tensor(tigris_stage_outputs(plan, last), last->outputs_count, x))
+        return UINT16_MAX;
+    for (uint16_t m = c; m < num_chain; m++) {
+        const uint16_t *ops = tigris_stage_ops(plan, stages[m]);
+        for (uint16_t i = m == c ? j + 1u : 0u; i < stages[m]->ops_count; i++) {
+            const tigris_op_t *later = &plan->ops[ops[i]];
+            if (lists_tensor(tigris_op_inputs(plan, later), later->num_inputs, x))
+                return UINT16_MAX;
+        }
+    }
+    return x;
+}
+
 /* Walks every member's op outputs at their band heights from s_in, as
  * chain_heights left it, adding the aligned band bytes to *total and
  * stopping after the first stage that takes it past limit. With mem set it
@@ -3758,6 +3788,12 @@ static tigris_exec_error_t chain_bands(
                 sp_j++;
             }
             const uint16_t *outs = tigris_op_outputs(plan, op);
+            const uint16_t shared = chain_in_place(plan, workspace, num_chain, c, j);
+            if (shared != UINT16_MAX) {
+                if (mem != NULL)
+                    mem->tensor_ptrs[outs[0]] = mem->tensor_ptrs[shared];
+                continue;
+            }
             for (uint8_t k = 0; k < op->num_outputs; k++) {
                 uint32_t bytes = (uint32_t)nhwc_band_bytes(plan, outs[k], cur_h, 0);
                 *total += TILE_ALIGN_UP(bytes);
@@ -3816,10 +3852,11 @@ static TIGRIS_NOINLINE tigris_exec_error_t chain_budget(
 }
 
 /* Runs member c of a chain on the current tile: per-op tile context, band
- * allocation unless line-buffered, the line-buffer roll, and the kernels. */
+ * allocation unless line-buffered, the line-buffer roll, and the kernels.
+ * *carried holds the rows the operator before kept from the last tile. */
 static TIGRIS_NOINLINE tigris_exec_error_t chain_run_stage(
-    const tigris_plan_t *plan, uint16_t c, int32_t tile, int32_t num_tiles,
-    int line_buffered, tigris_mem_t *mem, tigris_kernel_fn kernel,
+    const tigris_plan_t *plan, uint16_t num_chain, uint16_t c, int32_t tile, int32_t num_tiles,
+    int line_buffered, int32_t *carried, tigris_mem_t *mem, tigris_kernel_fn kernel,
     void *user_ctx, executor_workspace_impl_t *workspace)
 {
     const tigris_stage_t *st = workspace->stages[c];
@@ -3957,7 +3994,10 @@ static TIGRIS_NOINLINE tigris_exec_error_t chain_run_stage(
          * chains pre-allocated every op-output buffer once (persistent
          * across tiles), so skip the per-tile alloc and reuse those. */
         const uint16_t *outs = tigris_op_outputs(cplan, op);
-        for (uint8_t k = 0; !line_buffered && k < op->num_outputs; k++) {
+        const uint16_t shared = chain_in_place(cplan, workspace, num_chain, c, j);
+        if (shared != UINT16_MAX)
+            mem->tensor_ptrs[outs[0]] = mem->tensor_ptrs[shared];
+        for (uint8_t k = 0; !line_buffered && shared == UINT16_MAX && k < op->num_outputs; k++) {
             if (tigris_mem_alloc_fast(mem, outs[k],
                     (uint32_t)nhwc_band_bytes(cplan, outs[k], alloc_h, 0)) != TIGRIS_MEM_OK) {
                 CHAIN_DBG_MEM(mem);
@@ -3986,7 +4026,17 @@ static TIGRIS_NOINLINE tigris_exec_error_t chain_run_stage(
         mem->tile.out_row_start = 0;
         mem->tile.in_row_start  = 0;
         int fully_rolled = 0;
-        if (line_buffered && stage_rollable && op->num_outputs == 1) {
+        if (shared == UINT16_MAX)
+            *carried = 0;
+        if (*carried > 0) {
+            /* In place: the rows the operator before carried over already
+             * hold this one's values from the last tile. */
+            mem->tile.out_row_start = *carried;
+            mem->tile.in_row_start  = *carried;
+            mem->tile.out_h = op_full_out_h - *carried;
+            fully_rolled = mem->tile.out_h == 0;
+        } else if (line_buffered && stage_rollable && shared == UINT16_MAX &&
+                   op->num_outputs == 1) {
             uint16_t otid = outs[0];
             const tigris_tensor_t *ot = &cplan->tensors[otid];
             int32_t existing_out_h = op_full_out_h;
@@ -4027,6 +4077,7 @@ static TIGRIS_NOINLINE tigris_exec_error_t chain_run_stage(
                     mem->tile.in_row_start  = is_spatial ? 0 : overlap;
                     mem->tile.out_h = existing_out_h - overlap;
                     fully_rolled = mem->tile.out_h == 0;
+                    *carried = overlap;
                 }
             }
         }
@@ -4346,12 +4397,13 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_chain_tiled(
         }
 
         /* d. Run each stage in the chain */
+        int32_t carried = 0;
         for (uint16_t c = 0; c < num_chain; c++) {
 #ifdef TIGRIS_TRACE
             mem->trace_stage = (uint16_t)(first_idx + c);
 #endif
-            err = chain_run_stage(plan, c, tile, num_tiles, line_buffered,
-                                  mem, kernel, user_ctx, workspace);
+            err = chain_run_stage(plan, num_chain, c, tile, num_tiles, line_buffered,
+                                  &carried, mem, kernel, user_ctx, workspace);
             if (err != TIGRIS_EXEC_OK)
                 return err;
         }

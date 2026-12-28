@@ -112,15 +112,16 @@ static inline float tigris_hard_sigmoid(float x, const float params[2])
 }
 
 /** GELU of x: the tanh approximation when `approximate` is not 0, else the
- * exact form through erfc. */
-static inline float tigris_gelu(float x, uint8_t approximate)
+ * exact form through erfc. The caller names the tanh and erfc to use. */
+static inline float tigris_gelu(float x, uint8_t approximate, float (*tanh_fn)(float),
+                                float (*erfc_fn)(float))
 {
     float value;
     if (approximate != 0u) {
-        value = 0.5f * x * (1.0f + tanhf(
+        value = 0.5f * x * (1.0f + tanh_fn(
             0.7978845608028654f * (x + 0.044715f * x * x * x)));
     } else {
-        value = 0.5f * x * erfcf(-0.7071067811865475f * x);
+        value = 0.5f * x * erfc_fn(-0.7071067811865475f * x);
     }
     return value;
 }

@@ -16,6 +16,7 @@
 #include "tigris_kernel_window.h"
 #include "tigris_band.h"
 #include "tigris_binary_operands.h"
+#include "tigris_fixed_math.h"
 #include "tigris_iface_internal.h"
 #include "tigris_op_config.h"
 
@@ -1521,11 +1522,6 @@ static void lut_apply_s8(
         Y[i] = table[(uint8_t)X[i]];
 }
 
-static float logistic_s8_table(float x)
-{
-    return 1.0f / (1.0f + expf(-x));
-}
-
 /* Sigmoid, Erf and Tanh through a 256-entry table indexed by the input code:
  * round(f(real) / out_scale) + out_zp, clamped. A missing quantization reads
  * as scale 1, zero point 0. With `checked`, a missing tensor or an output
@@ -1853,7 +1849,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_elu_s8(
     float inverse_scale = 1.0f / view.output_quant->scale;
     for (int32_t value = -128; value <= 127; value++) {
         float real = view.input_quant->scale * (float)(value - view.input_quant->zero_point);
-        float transformed = real < 0.0f ? expf(real) - 1.0f : real;
+        float transformed = real < 0.0f ? tigris_fixed_exp(real) - 1.0f : real;
         float rescaled = roundf(transformed * inverse_scale);
         float quantized = rescaled + (float)view.output_quant->zero_point;
         if (!isfinite(quantized) || (double)quantized < (double)INT32_MIN ||
@@ -2135,7 +2131,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_gelu_s8(
     float inverse_scale = 1.0f / oq->scale;
     for (int32_t i = -128; i <= 127; i++) {
         float x = iq->scale * (float)(i - iq->zero_point);
-        float code = roundf(tigris_gelu(x, mode[0]) * inverse_scale) + (float)oq->zero_point;
+        float code = roundf(tigris_gelu(x, mode[0], tigris_fixed_tanh, tigris_fixed_erfc) * inverse_scale) + (float)oq->zero_point;
         lut[(uint8_t)(int8_t)i] = code > 127.0f ? 127 : code < -128.0f ? -128 : (int8_t)code;
     }
     lut_apply_s8(plan, op, mem, lut);
@@ -2468,12 +2464,12 @@ static TIGRIS_KERNEL_NOINLINE int kern_softmax_s8(
 
         float sum = 0.0f;
         for (uint32_t c = 0; c < classes; c++)
-            sum += expf(in_scale * (float)((int32_t)x[c] - max_q));
+            sum += tigris_fixed_exp(in_scale * (float)((int32_t)x[c] - max_q));
         if (sum == 0.0f)
             return -1;
 
         for (uint32_t c = 0; c < classes; c++) {
-            float probability = expf(in_scale * (float)((int32_t)x[c] - max_q)) / sum;
+            float probability = tigris_fixed_exp(in_scale * (float)((int32_t)x[c] - max_q)) / sum;
             y[c] = clamp_s8((int32_t)roundf(probability / out_scale) + out_zp);
         }
     }
@@ -2972,7 +2968,7 @@ int tigris_dispatch_kernel_s8(
     case TIGRIS_OP_RESIZE: return kern_resize_nearest_s8(plan, op, mem);
 #endif
 #if TIGRIS_KERNEL_S8_SIGMOID
-    case TIGRIS_OP_SIGMOID: return kern_float_lut_s8(plan, op, mem, logistic_s8_table, 0);
+    case TIGRIS_OP_SIGMOID: return kern_float_lut_s8(plan, op, mem, tigris_fixed_logistic, 0);
 #endif
 #if TIGRIS_KERNEL_S8_GELU
     case TIGRIS_OP_GELU: return kern_gelu_s8(plan, op, op_index, mem);
@@ -2981,7 +2977,7 @@ int tigris_dispatch_kernel_s8(
     case TIGRIS_OP_HARD_SIGMOID: return kern_hard_sigmoid_s8(plan, op, op_index, mem);
 #endif
 #if TIGRIS_KERNEL_S8_TANH
-    case TIGRIS_OP_TANH: return kern_float_lut_s8(plan, op, mem, tanhf, 0);
+    case TIGRIS_OP_TANH: return kern_float_lut_s8(plan, op, mem, tigris_fixed_tanh, 0);
 #endif
 #if TIGRIS_KERNEL_S8_SOFTMAX
     case TIGRIS_OP_SOFTMAX: return kern_softmax_s8(plan, op, mem);
@@ -3020,7 +3016,7 @@ int tigris_dispatch_kernel_s8(
     case TIGRIS_OP_MATMUL: return kern_matmul_s8(plan, op, mem);
 #endif
 #if TIGRIS_KERNEL_S8_ERF
-    case TIGRIS_OP_ERF: return kern_float_lut_s8(plan, op, mem, erff, 1);
+    case TIGRIS_OP_ERF: return kern_float_lut_s8(plan, op, mem, tigris_fixed_erf, 1);
 #endif
 #if TIGRIS_KERNEL_S8_HARDSWISH
     case TIGRIS_OP_HARDSWISH: return kern_hardswish_s8(plan, op, mem);

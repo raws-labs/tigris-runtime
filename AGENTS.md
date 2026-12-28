@@ -12,6 +12,7 @@ C runtime that loads `.tgrs` plans and executes them in caller-owned fast and sl
 
 ## Layout
 - `src/tigris_kernels.c` float32 reference, `tigris_kernels_s8.c` int8 reference, `tigris_kernels_esp_nn.c` and `tigris_kernels_cmsis_nn.c` adapters (empty translation units unless `TIGRIS_HAS_ESP_NN` / `TIGRIS_HAS_CMSIS_NN` is defined). `src/tigris_accel_policy.h` is the host-testable rule for native adapter vs `s8_ref` per op.
+- `src/tigris_fixed_math.h`: exp, logistic, tanh, erf and erfc in integer arithmetic. The int8 kernels use these and never the C library's, whose rounding differs between platforms.
 - `include/tigris.h`: the `TIGRIS_SCHEMA_VERSION*` macros define the accepted plan-schema range. `include/tigris_config.h`: `TIGRIS_MAX_*` table limits and `TIGRIS_ENABLE_DEFAULT_EXECUTOR_WORKSPACE`, all overridable; `stack_config_compile` keeps the reduced-limit build compiling.
 - `test/schema_compat/`: one frozen plan per schema version. `test/cmsis_stub/`: declaration-only CMSIS-NN headers so the adapter compiles in native CI (`cmsis_adapter_compile`, `test_cmsis_arena`).
 - `CONTRIBUTING.md` (Releasing), `idf_component.yml`, `.github/workflows/publish-component.yml`: ESP Component Registry publishing. Pushing a `v*` tag uploads the repo as the component; `idf_component.yml` `version` must equal the tag; needs the `IDF_COMPONENT_API_TOKEN` secret. The manifest ships only `examples/esp32/getting-started`.

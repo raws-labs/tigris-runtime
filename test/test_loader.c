@@ -6750,6 +6750,7 @@ static void test_fuzz_regressions(void)
         const char *filename;
         tigris_error_t expected;
     } inputs[] = {
+        {"add-shift-of-31.tgrs", TIGRIS_ERR_BAD_SECTION},
         {"binary-op-without-output.tgrs", TIGRIS_ERR_BAD_OPERATOR},
         {"misaligned-state-section.tgrs", TIGRIS_ERR_BAD_SECTION},
         {"tiled-stage-without-operators.tgrs", TIGRIS_ERR_BAD_SECTION},

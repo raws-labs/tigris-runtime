@@ -5546,6 +5546,75 @@ static void test_stateless_lstm_loader_contract(void)
     }
 }
 
+/* Gives the one operator of a Gru or Lstm plan its initial states as model
+ * inputs: `states` copies of its state outputs, tensors 2 and up. The sections
+ * after the tensor table move by STATE_INPUTS_SIZE. Returns the new size. */
+#define STATE_INPUTS_SIZE (2u * (uint32_t)sizeof(tigris_tensor_t))
+static uint32_t add_state_inputs(uint8_t *buf, uint32_t size, uint16_t states)
+{
+    tigris_file_header_t *h = (tigris_file_header_t *)buf;
+    tigris_section_entry_t *dir = (tigris_section_entry_t *)(buf + sizeof(*h));
+    tigris_tensor_t *t = (tigris_tensor_t *)(buf + dir[0].offset);
+    memmove(&t[6], &t[4], size - dir[0].offset - 4u * sizeof(*t));
+    for (int i = 1; dir[i].type != 0u; i++)
+        dir[i].offset += STATE_INPUTS_SIZE;
+    tigris_op_t *op = (tigris_op_t *)(buf + dir[1].offset);
+    tigris_stage_t *stage = (tigris_stage_t *)(buf + dir[2].offset);
+    /* The operator's, the stage's and the model's inputs, their outputs, and
+     * last the stage's operator. */
+    const uint16_t indices[2][8] = {{0, 4, 1, 2, 3, 0, 0, 0}, {0, 4, 5, 1, 2, 3, 0, 0}};
+    memcpy(buf + dir[3].offset, indices[states - 1u], sizeof(indices[0]));
+    for (uint16_t i = 0u; i < states; i++) {
+        t[4u + i] = t[2u + i];
+        t[4u + i].flags = TIGRIS_TENSOR_MODEL_INPUT;
+    }
+    h->num_tensors = (uint16_t)(4u + states);
+    h->num_model_inputs = (uint8_t)(1u + states);
+    h->model_io_off = 0;
+    h->file_size = size + STATE_INPUTS_SIZE;
+    op->num_inputs = (uint8_t)(1u + states);
+    op->inputs_off = stage->inputs_off = 0;
+    op->outputs_off = stage->outputs_off = (uint16_t)(1u + states);
+    stage->inputs_count = op->num_inputs;
+    stage->outputs_count = h->num_model_outputs;
+    stage->ops_off = 7;
+    return h->file_size;
+}
+
+/* A float32 Gru or Lstm takes its initial states as tensors, of the shape of
+ * the states it writes, in place of the initial constants. */
+static void test_recurrent_state_inputs(void)
+{
+    _Alignas(16) uint8_t buf[LSTM_PLAN_SIZE + STATE_INPUTS_SIZE];
+    tigris_plan_t plan;
+    printf("  test_recurrent_state_inputs...\n");
+    for (int time_major = 0; time_major < 2; time_major++) {
+        for (uint16_t states = 1u; states < 3u; states++) {
+            const uint32_t listed = (states == 1u ? GRU_ATTRS_OFF : LSTM_ATTRS_OFF) + STATE_INPUTS_SIZE + 7u;
+            memset(buf, 0, sizeof(buf));
+            if (states == 1u)
+                build_gru_plan(buf, time_major);
+            else
+                build_stateless_lstm_plan(buf, time_major);
+            const uint32_t size = add_state_inputs(buf, states == 1u ? GRU_PLAN_SIZE : LSTM_PLAN_SIZE, states);
+            tigris_tensor_t *t = (tigris_tensor_t *)(buf + LSTM_TENSORS_OFF);
+            TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), TIGRIS_ERR_BAD_OPERATOR,
+                           "initial states are inputs or constants, not both");
+            buf[listed] -= (uint8_t)(2u * states);
+            TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), TIGRIS_OK, "initial states as inputs load");
+            for (uint16_t i = 0u; i < states; i++) {
+                const tigris_tensor_t saved = t[4u + i];
+                t[4u + i].shape_off = t[1].shape_off;
+                t[4u + i].size_bytes = t[1].size_bytes;
+                t[4u + i].ndim = 3u;
+                TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), TIGRIS_ERR_BAD_OPERATOR,
+                               "an initial state has the shape of its result");
+                t[4u + i] = saved;
+            }
+        }
+    }
+}
+
 static void test_prelu_tiling_contract(void)
 {
     _Alignas(4) uint8_t buf[PRELU_PLAN_SIZE + 60u];
@@ -8181,6 +8250,7 @@ int main(void)
     test_activation_semantic_contract();
     test_prelu_loader_contract();
     test_gru_loader_contract();
+    test_recurrent_state_inputs();
     test_stateless_lstm_loader_contract();
     test_prelu_tiling_contract();
     test_activation_tiling_contract();

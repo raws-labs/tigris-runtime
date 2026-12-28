@@ -3029,9 +3029,11 @@ static int kern_gru_f32(const tigris_plan_t *plan, const tigris_op_t *op,
     const float *w = (const float *)tigris_op_constant(plan, op_index, 0u);
     const float *r = (const float *)tigris_op_constant(plan, op_index, 1u);
     const float *b = (const float *)tigris_op_constant(plan, op_index, 2u);
-    const float *initial = (const float *)tigris_op_constant(plan, op_index, 3u);
+    const uint8_t given = op->num_inputs == 2u ? 1u : 0u;
+    const float *initial = given ? (const float *)tigris_mem_tensor_ptr(mem, ins[1]) :
+                           (const float *)tigris_op_constant(plan, op_index, 3u);
     const uint8_t *params = tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_GRU, NULL);
-    if (!x || (first && !y) || !h || !work || !w || !r || !b || !params)
+    if (!x || (given && !initial) || (first && !y) || !h || !work || !w || !r || !b || !params)
         return -1;
     int32_t time_major, before_reset;
     memcpy(&time_major, params, sizeof(time_major));
@@ -3041,7 +3043,8 @@ static int kern_gru_f32(const tigris_plan_t *plan, const tigris_op_t *op,
     const size_t steps = (size_t)(time_major ? xs[0] : xs[1]);
     const size_t batch = mem->tile.active ? (size_t)mem->tile.out_h :
                          (size_t)(time_major ? xs[1] : xs[0]);
-    const size_t origin = mem->tile.active ? (size_t)mem->tile.out_row_origin : 0u;
+    /* A band reads its rows of the initial constant; a state input comes banded. */
+    const size_t origin = (!given && mem->tile.active) ? (size_t)mem->tile.out_row_origin : 0u;
     const size_t features = (size_t)xs[2], units = (size_t)hs[1];
     const float *wz = w, *wr = w + units * features, *wh = w + 2u * units * features;
     const float *rz = r, *rr = r + units * units, *rh = r + 2u * units * units;

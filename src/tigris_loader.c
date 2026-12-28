@@ -2907,7 +2907,7 @@ static tigris_error_t validate_attribute_value(
             int32_t shift;
             memcpy(&multiplier, data + (uint32_t)pair * 8u, sizeof(multiplier));
             memcpy(&shift, data + (uint32_t)pair * 8u + 4u, sizeof(shift));
-            if (multiplier < 0 || shift < -31 || shift > 31)
+            if (multiplier < 0 || shift < -31 || shift > 30)
                 return TIGRIS_ERR_BAD_SECTION;
         }
         break;

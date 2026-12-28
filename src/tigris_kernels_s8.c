@@ -122,11 +122,19 @@ static inline void compute_quant_mult(double scale, int32_t *mult, int *shift)
     *shift = e;
 }
 
+/* compute_quant_mult for callers that take any scale: one past the largest left
+ * shift of an int32 saturates. */
+static inline void compute_saturated_quant_mult(double scale, int32_t *mult, int *shift)
+{
+    compute_quant_mult(scale, mult, shift);
+    if (*shift > 30) { *mult = INT32_MAX; *shift = 30; }
+}
+
 /** Fold a positive sample count into a quantized scale for a mean. */
 static inline void compute_mean_quant_mult(
     double scale, int32_t count, int32_t *mult, int *shift)
 {
-    compute_quant_mult(scale, mult, shift);
+    compute_saturated_quant_mult(scale, mult, shift);
     if (count > 1) {
         int s = 0;
         for (uint32_t remaining = (uint32_t)count; remaining > 1u; remaining >>= 1)
@@ -886,7 +894,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_addsub_s8(
         double twice_max = 2.0 * ((sa > sb) ? (double)sa : (double)sb);
         compute_quant_mult((double)sa / twice_max, &a_mult, &a_shift);
         compute_quant_mult((double)sb / twice_max, &b_mult, &b_shift);
-        compute_quant_mult(
+        compute_saturated_quant_mult(
             twice_max / ((double)ADD_S8_SCALE * (double)sy),
             &y_mult, &y_shift);
     }
@@ -2037,7 +2045,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_requantize_s8(
         return -1;
     int32_t multiplier;
     int shift;
-    compute_quant_mult((double)in_qp->scale / (double)out_qp->scale, &multiplier, &shift);
+    compute_saturated_quant_mult((double)in_qp->scale / (double)out_qp->scale, &multiplier, &shift);
     const uint32_t count = tigris_tile_numel(plan, x_index, mem);
     apply_pointwise_row_offset_s8(plan, x_index, mem, &X, &Y);
     for (uint32_t i = 0u; i < count; i++) {
@@ -2516,7 +2524,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_mul_s8(
      * derived in double from the three scales as TFLite's Prepare does. */
     int32_t y_mult;
     int y_shift;
-    compute_quant_mult((double)sa * (double)sb / (double)sy, &y_mult, &y_shift);
+    compute_saturated_quant_mult((double)sa * (double)sb / (double)sy, &y_mult, &y_shift);
 
     const int fused = op->fused_act != TIGRIS_ACT_NONE;
     const mul_s8_t params = { za, zb, zy, y_mult, y_shift,

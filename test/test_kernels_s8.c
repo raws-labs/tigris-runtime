@@ -620,6 +620,12 @@ static void test_global_avg_pool_s8(void)
 
     int8_t *out = (int8_t *)ptrs[t_out];
     TEST_ASSERT_EQ(out[0], 5, "avg(2,4,6,8) = 5");
+
+    /* A ratio of scales past the largest left shift saturates. */
+    test_qp[out_qp_idx].scale = 1e-20f;
+    memcpy(ptrs[t_in], (const int8_t[]){0, 0, 1, 0}, 4);
+    TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL), 0, "scale ratio of 1e20");
+    TEST_ASSERT_EQ(((int8_t *)ptrs[t_out])[0], 127, "0.25 at scale 1e-20 saturates");
 }
 
 /* A whole-map AveragePool lowered to a global pool keeps TFLite

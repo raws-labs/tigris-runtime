@@ -5518,7 +5518,7 @@ static void test_stateless_lstm_loader_contract(void)
         for (uint16_t k = 0u; k < 14u; k++) {
             w[k].offset = at;
             if (k < 8u) w[k].size_bytes /= 4u;
-            at += w[k].size_bytes;
+            at += align4(w[k].size_bytes);
         }
         encoded[listed] = twelve;
         tigris_op_attribute_t *lstm = (tigris_op_attribute_t *)(encoded + LSTM_ATTRS_OFF + 4u) + 1;
@@ -7982,6 +7982,20 @@ static void build_blocked_plan(uint8_t *buf)
         ops[i].weight_idx = i < 6u ? 1u : 2u;
 }
 
+static void test_weights_start_on_words(void)
+{
+    printf("  test_weights_start_on_words...\n");
+    _Alignas(4) uint8_t buf[STAGED_PLAN_SIZE];
+    tigris_plan_t plan;
+    for (uint32_t offset = 4u; offset <= 8u; offset++) {
+        memset(buf, 0, sizeof(buf));
+        build_staged_plan(buf);
+        ((tigris_weight_entry_t *)(buf + STAGED_WEIGHTS_OFF))->offset = offset;
+        TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan),
+                       offset % 4u ? TIGRIS_ERR_BAD_SECTION : TIGRIS_OK, "a weight starts on a word");
+    }
+}
+
 static void test_weight_ranges_overlap_only_across_blocks(void)
 {
     printf("  test_weight_ranges_overlap_only_across_blocks...\n");
@@ -8157,6 +8171,7 @@ int main(void)
     test_if_runs_one_graph_for_both_branches();
     test_constants_stay_in_their_weight_block();
     test_constants_do_not_overlap_in_their_weight_block();
+    test_weights_start_on_words();
     test_weight_ranges_overlap_only_across_blocks();
     test_oldest_schema_validates_operators();
     test_schemas_before_4_are_refused();

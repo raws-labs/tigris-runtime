@@ -89,6 +89,25 @@ static int quant_channels_fit(
     return qp->num_channels == 1 || qp->num_channels == channels;
 }
 
+/* The operator requantizes with the output's stored shifts. A left shift past
+ * bit 30 is undefined, and so is the negation of INT32_MIN; a long right shift
+ * gives zero. Other operators never read their tensors' shifts. */
+static int requant_fits(
+    const tigris_plan_t *plan, const tigris_tensor_t *output,
+    uint32_t channels)
+{
+    if (!quant_channels_fit(plan, output, channels))
+        return 0;
+    const tigris_quant_param_t *qp = tigris_tensor_quant(plan, output);
+    if (output->dtype != 3 || qp == NULL)
+        return 1;
+    const int32_t *shifts = tigris_quant_shifts(plan, qp);
+    for (uint16_t i = 0; i < qp->num_channels; i++)
+        if (shifts[i] > 30 || shifts[i] == INT32_MIN)
+            return 0;
+    return 1;
+}
+
 static int op_has_no_weights(const tigris_op_t *op)
 {
     return op->weight_idx == TIGRIS_NO_WEIGHT && op->bias_idx == TIGRIS_NO_WEIGHT;
@@ -1363,7 +1382,7 @@ static tigris_error_t validate_contract_conv(const tigris_plan_t *plan,
     uint64_t bias_bytes = (uint64_t)output_channels * sizeof(int32_t);
     if (!weight_size_is(plan, op->weight_idx, weight_bytes) ||
         !optional_bias_size_is(plan, op->bias_idx, bias_bytes) ||
-        !quant_channels_fit(plan, output, output_channels))
+        !requant_fits(plan, output, output_channels))
         return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
@@ -1393,7 +1412,7 @@ static tigris_error_t validate_contract_conv1d(const tigris_plan_t *plan,
     uint64_t bias_bytes = (uint64_t)output_channels * sizeof(int32_t);
     if (!weight_size_is(plan, op->weight_idx, weight_bytes) ||
         !optional_bias_size_is(plan, op->bias_idx, bias_bytes) ||
-        !quant_channels_fit(plan, output, output_channels))
+        !requant_fits(plan, output, output_channels))
         return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
@@ -1428,7 +1447,7 @@ static tigris_error_t validate_contract_fully_conn(const tigris_plan_t *plan,
     uint64_t bias_bytes = (uint64_t)output_channels * sizeof(int32_t);
     if (!weight_size_is(plan, op->weight_idx, weight_bytes) ||
         !optional_bias_size_is(plan, op->bias_idx, bias_bytes) ||
-        !quant_channels_fit(plan, output, output_channels))
+        !requant_fits(plan, output, output_channels))
         return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
@@ -1827,7 +1846,8 @@ static tigris_error_t validate_contract_matmul(const tigris_plan_t *plan,
     }
     if (a_shape[last] != b_shape[last - 1u] ||
         y_shape[last - 1u] != a_shape[last - 1u] ||
-        y_shape[last] != b_shape[last])
+        y_shape[last] != b_shape[last] ||
+        !requant_fits(plan, output, 1))
         return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }
@@ -2047,7 +2067,7 @@ static tigris_error_t validate_contract_conv_transpose(const tigris_plan_t *plan
      * guard as the CONV case above. */
     if (!weight_size_is(plan, op->weight_idx, weight_bytes) ||
         !optional_bias_size_is(plan, op->bias_idx, bias_bytes) ||
-        !quant_channels_fit(plan, output, output_channels))
+        !requant_fits(plan, output, output_channels))
         return TIGRIS_ERR_BAD_OPERATOR;
     return TIGRIS_OK;
 }

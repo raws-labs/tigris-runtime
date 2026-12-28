@@ -6175,7 +6175,7 @@ static void build_conv_transpose_quant_plan(uint8_t *buf, uint16_t num_channels)
     qp->zero_point = 0;
     qp->num_channels = num_channels;
     qp->multiplier_off = 0;
-    qp->shift_off = num_channels;
+    qp->shift_off = 3;
     qp->_pad = 0; /* page 0 */
     int32_t *quant_data =
         (int32_t *)(buf + CONVTQ_QUANT_OFF + 4u + sizeof(tigris_quant_param_t));
@@ -6639,6 +6639,38 @@ static void test_schemas_before_4_are_refused(void)
 }
 
 /* Inputs that once crashed the loader, each with the result it gives now. */
+/* A Conv requantizes with the shifts its output tensor stores. */
+static void test_requant_shift_range(void)
+{
+    static const struct {
+        int32_t shift;
+        tigris_error_t expected;
+    } cases[] = {
+        {30, TIGRIS_OK}, {31, TIGRIS_ERR_BAD_OPERATOR}, {-40, TIGRIS_OK}, {INT32_MIN, TIGRIS_ERR_BAD_OPERATOR},
+    };
+    char path[512];
+    uint32_t len = 0;
+    tigris_plan_t plan;
+
+    printf("  test_requant_shift_range...\n");
+    snprintf(path, sizeof(path), "%s/schema-v11-scheduled-peak.tgrs", TIGRIS_SCHEMA_COMPAT_DIR);
+    uint8_t *buf = load_file(path, &len);
+    TEST_ASSERT(buf != NULL, "int8 Conv plan is readable");
+    if (!buf)
+        return;
+    TEST_ASSERT_EQ(tigris_plan_load(buf, len, &plan), TIGRIS_OK, "int8 Conv plan loads");
+    const tigris_quant_param_t *qp = tigris_tensor_quant(&plan, &plan.tensors[plan.model_outputs[0]]);
+    TEST_ASSERT(qp != NULL && qp->num_channels > 1, "the Conv requantizes per channel");
+    if (qp) {
+        uint8_t *last = buf + ((const uint8_t *)(tigris_quant_shifts(&plan, qp) + qp->num_channels - 1) - buf);
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            memcpy(last, &cases[i].shift, sizeof(cases[i].shift));
+            TEST_ASSERT_EQ(tigris_plan_load(buf, len, &plan), cases[i].expected, "requantization shift range");
+        }
+    }
+    free(buf);
+}
+
 static void test_fuzz_regressions(void)
 {
     static const struct {
@@ -8079,6 +8111,7 @@ int main(void)
 
     printf("\nFuzz regressions:\n");
     test_fuzz_regressions();
+    test_requant_shift_range();
 
     printf("\nStruct size tests:\n");
     test_struct_sizes();

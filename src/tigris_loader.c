@@ -2500,6 +2500,10 @@ static tigris_error_t locate_optional_sections(tigris_load_state_t *ctx)
             return TIGRIS_ERR_BAD_SECTION;
         ctx->candidate.weight_entries = (const tigris_weight_entry_t *)(ctx->buf + off);
         /* weight_blob set below only if no compressed blocks */
+        /* Kernels read float and int32 weights in place, or from a decoded block. */
+        for (uint16_t i = 0; i < ctx->hdr->num_weights; i++)
+            if (ctx->candidate.weight_entries[i].offset % sizeof(int32_t) != 0)
+                return TIGRIS_ERR_BAD_SECTION;
     }
 
     /* Weight blocks - compressed per-stage weight data (optional) */
@@ -2588,6 +2592,8 @@ static tigris_error_t locate_optional_sections(tigris_load_state_t *ctx)
     if (ctx->candidate.weight_entries && !ctx->candidate.weight_blocks) {
         uint32_t off = ctx->section_offsets[TIGRIS_SEC_WEIGHTS];
         uint32_t entries_size = (uint32_t)ctx->hdr->num_weights * sizeof(tigris_weight_entry_t);
+        if ((off + entries_size) % sizeof(int32_t) != 0)
+            return TIGRIS_ERR_BAD_SECTION;
         ctx->candidate.weight_blob = ctx->buf + off + entries_size;
     }
 

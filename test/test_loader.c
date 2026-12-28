@@ -707,9 +707,11 @@ static uint8_t *build_chain_plan(uint16_t stage_count, uint8_t ndim, const uint1
 static void test_reads_follow_writes(void)
 {
     printf("  test_reads_follow_writes...\n");
-    static const char *const what[3] = {"both stages read a model input", "a stage input nothing wrote is refused",
-                                        "an operator input the stage does not list is refused"};
-    for (int damage = 0; damage < 3; damage++) {
+    static const char *const what[5] = {"both stages read a model input", "a stage input nothing wrote is refused",
+                                        "an operator input the stage does not list is refused",
+                                        "a stage output no operator writes is refused",
+                                        "a model output no stage writes is refused"};
+    for (int damage = 0; damage < 5; damage++) {
         uint32_t size = 0;
         tigris_plan_t plan;
         uint8_t *buf = build_chain_plan(2u, 4u, NULL, 0u, &size);
@@ -723,6 +725,16 @@ static void test_reads_follow_writes(void)
             ((tigris_tensor_t *)(buf + dir[0].offset))[1].flags = 0;
         } else if (damage == 2) {
             ((tigris_stage_t *)(buf + dir[2].offset))[1].inputs_count = 0;
+        } else if (damage == 3) {
+            const tigris_stage_t *stage = (const tigris_stage_t *)(buf + dir[2].offset);
+            ((uint16_t *)(buf + dir[3].offset))[stage->outputs_off] = 1;
+        } else if (damage == 4) {
+            /* Tensor 1 is the model's output, no longer an input, and the second stage leaves it out. */
+            hdr->num_model_inputs = 1;
+            hdr->num_model_outputs = 1;
+            ((tigris_tensor_t *)(buf + dir[0].offset))[1].flags = TIGRIS_TENSOR_MODEL_OUTPUT;
+            hdr->num_stages = 1;
+            hdr->num_ops = 1;
         }
         TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), damage ? TIGRIS_ERR_BAD_OPERATOR : TIGRIS_OK,
                        what[damage]);
@@ -2005,6 +2017,8 @@ static void build_transpose_plan(uint8_t *buf)
     stage->ops_count = 1;
     stage->inputs_off = 2;
     stage->inputs_count = 1;
+    stage->outputs_off = 3;
+    stage->outputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -4329,6 +4343,8 @@ static void build_semantic_plan(
     stage->ops_count = 1;
     stage->inputs_off = 0;
     stage->inputs_count = 2;
+    stage->outputs_off = 2;
+    stage->outputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -5225,6 +5241,7 @@ static void build_gru_plan(uint8_t *buf, int time_major)
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 248);
     stage->ops_off = 4; stage->ops_count = 1;
     stage->inputs_off = 5; stage->inputs_count = 1;
+    stage->outputs_off = 6; stage->outputs_count = 2;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
     const uint16_t indices[8] = {0, 1, 2, 3, 0, 0, 1, 2};
@@ -5427,6 +5444,7 @@ static void build_stateless_lstm_plan(uint8_t *buf, int time_major)
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 248);
     stage->ops_off = 4; stage->ops_count = 1;
     stage->inputs_off = 5; stage->inputs_count = 1;
+    stage->outputs_off = 6; stage->outputs_count = 3;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
     const uint16_t indices[9] = {0, 1, 2, 3, 0, 0, 1, 2, 3};
@@ -6047,6 +6065,8 @@ static void build_conv_transpose_plan(uint8_t *buf)
     stage->ops_count = 1;
     stage->inputs_off = 2;
     stage->inputs_count = 1;
+    stage->outputs_off = 3;
+    stage->outputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -6201,6 +6221,8 @@ static void build_conv_transpose_quant_plan(uint8_t *buf, uint16_t num_channels)
     stage->ops_count = 1;
     stage->inputs_off = 2;
     stage->inputs_count = 1;
+    stage->outputs_off = 3;
+    stage->outputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -7026,6 +7048,7 @@ static void build_movement_plan(uint8_t *buf, const movement_golden_t *gold)
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 232);
     stage->ops_off = 3; stage->ops_count = 1;
     stage->inputs_off = 4; stage->inputs_count = h->num_model_inputs;
+    stage->outputs_off = 2; stage->outputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
     uint16_t *indices = (uint16_t *)(buf + 260);
@@ -7252,6 +7275,7 @@ static void build_bool_plan(uint8_t *buf, const bool_golden_t *gold)
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 280);
     stage->ops_off = 39; stage->ops_count = 1;
     stage->inputs_off = 40; stage->inputs_count = gold->inputs;
+    stage->outputs_off = gold->inputs; stage->outputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN; stage->chain_id = TIGRIS_NO_CHAIN;
     uint16_t *qh = (uint16_t *)(buf + 544);
     qh[0] = 4; qh[1] = 1;
@@ -7344,6 +7368,7 @@ static void test_bool_contract(void)
             build_bool_plan(buf, gold);
             uint16_t *indices = (uint16_t *)(buf + 320);
             indices[36] = out; op->outputs_off = 36;
+            ((tigris_stage_t *)(buf + 280))->outputs_off = 36;
             for (uint8_t i = 0; i < 33; i++) indices[i] = 0;
             q[0].zero_point = -128;
             op->num_inputs = 15;

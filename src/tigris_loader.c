@@ -3697,9 +3697,18 @@ static int written_before_stage(const tigris_plan_t *plan, uint16_t g, uint16_t 
     return 0;
 }
 
+/* Whether one of the first `count` operators of a stage writes a tensor. */
+static int written_in_stage(const tigris_plan_t *plan, const uint16_t *ops, uint16_t count, uint16_t tensor)
+{
+    for (uint16_t i = 0u; i < count; i++)
+        if (tensor_listed(tigris_op_outputs(plan, &plan->ops[ops[i]]), plan->ops[ops[i]].num_outputs, tensor))
+            return 1;
+    return 0;
+}
+
 /* An operator reads a stage input or what an earlier operator of the stage
- * wrote, and a stage input holds a value by then. Any other tensor has no
- * memory when a kernel asks for it. */
+ * wrote, a stage input holds a value by then, and stages and graphs write
+ * their outputs. Any other tensor has no memory when a kernel asks for it. */
 static int reads_follow_writes(const tigris_plan_t *plan)
 {
     for (uint16_t s = 0u; s < plan->header->num_stages; s++) {
@@ -3713,13 +3722,23 @@ static int reads_follow_writes(const tigris_plan_t *plan)
             const tigris_op_t *op = &plan->ops[ops[j]];
             const uint16_t *ins = tigris_op_inputs(plan, op);
             for (uint8_t k = 0u; k < op->num_inputs; k++) {
-                int held = tensor_listed(stage_ins, stage->inputs_count, ins[k]);
-                for (uint16_t e = 0u; e < j && !held; e++)
-                    held = tensor_listed(tigris_op_outputs(plan, &plan->ops[ops[e]]),
-                                        plan->ops[ops[e]].num_outputs, ins[k]);
-                if (!held) return 0;
+                if (!tensor_listed(stage_ins, stage->inputs_count, ins[k]) &&
+                    !written_in_stage(plan, ops, j, ins[k]))
+                    return 0;
             }
         }
+        const uint16_t *stage_outs = tigris_stage_outputs(plan, stage);
+        for (uint16_t i = 0u; i < stage->outputs_count; i++)
+            if (!written_in_stage(plan, ops, stage->ops_count, stage_outs[i])) return 0;
+    }
+    for (uint8_t i = 0u; i < plan->header->num_model_outputs; i++)
+        if (!written_before_stage(plan, 0u, plan->num_subgraphs != 0u ? plan->subgraphs[0].num_stages :
+                                  plan->header->num_stages, plan->model_outputs[i])) return 0;
+    for (uint16_t g = 1u; g < plan->num_subgraphs; g++) {
+        const tigris_subgraph_t *graph = &plan->subgraphs[g];
+        for (uint16_t i = 0u; i < graph->outputs_count; i++)
+            if (!written_before_stage(plan, g, (uint16_t)(graph->first_stage + graph->num_stages),
+                                      plan->index_pool[graph->outputs_off + i])) return 0;
     }
     return 1;
 }

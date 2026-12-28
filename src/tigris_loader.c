@@ -3664,6 +3664,60 @@ static int streamed_input_valid(const tigris_plan_t *plan)
            tigris_stage_band_kind(plan, first, NULL) == TIGRIS_BAND_KIND_STRIPE;
 }
 
+static int tensor_listed(const uint16_t *list, uint32_t count, uint16_t tensor)
+{
+    for (uint32_t i = 0u; i < count; i++)
+        if (list[i] == tensor) return 1;
+    return 0;
+}
+
+/* Whether a tensor holds a value before stage s of graph g runs: the graph's
+ * input, state, or an output of an earlier stage of that graph. */
+static int written_before_stage(const tigris_plan_t *plan, uint16_t g, uint16_t s, uint16_t tensor)
+{
+    if ((plan->tensors[tensor].flags & TIGRIS_TENSOR_STATE) != 0u ||
+        (g == 0u && tensor_listed(plan->model_inputs, plan->header->num_model_inputs, tensor)))
+        return 1;
+    uint16_t first = 0u;
+    if (g > 0u) {
+        const tigris_subgraph_t *graph = &plan->subgraphs[g];
+        if (tensor_listed(plan->index_pool + graph->inputs_off, graph->inputs_count, tensor))
+            return 1;
+        first = graph->first_stage;
+    }
+    for (uint16_t e = first; e < s; e++)
+        if (tensor_listed(tigris_stage_outputs(plan, &plan->stages[e]), plan->stages[e].outputs_count, tensor))
+            return 1;
+    return 0;
+}
+
+/* An operator reads a stage input or what an earlier operator of the stage
+ * wrote, and a stage input holds a value by then. Any other tensor has no
+ * memory when a kernel asks for it. */
+static int reads_follow_writes(const tigris_plan_t *plan)
+{
+    for (uint16_t s = 0u; s < plan->header->num_stages; s++) {
+        const tigris_stage_t *stage = &plan->stages[s];
+        const uint16_t *stage_ins = tigris_stage_inputs(plan, stage);
+        const uint16_t *ops = tigris_stage_ops(plan, stage);
+        const uint16_t g = graph_of_stage(plan, s);
+        for (uint16_t i = 0u; i < stage->inputs_count; i++)
+            if (!written_before_stage(plan, g, s, stage_ins[i])) return 0;
+        for (uint16_t j = 0u; j < stage->ops_count; j++) {
+            const tigris_op_t *op = &plan->ops[ops[j]];
+            const uint16_t *ins = tigris_op_inputs(plan, op);
+            for (uint8_t k = 0u; k < op->num_inputs; k++) {
+                int held = tensor_listed(stage_ins, stage->inputs_count, ins[k]);
+                for (uint16_t e = 0u; e < j && !held; e++)
+                    held = tensor_listed(tigris_op_outputs(plan, &plan->ops[ops[e]]),
+                                        plan->ops[ops[e]].num_outputs, ins[k]);
+                if (!held) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 static tigris_error_t validate_graph_and_publish(tigris_load_state_t *ctx)
 {
     if (ctx->next_scheduled_op != ctx->hdr->num_ops)
@@ -3718,6 +3772,9 @@ static tigris_error_t validate_graph_and_publish(tigris_load_state_t *ctx)
             return graph_error;
         ctx->candidate.subgraph_depth = depth;
     }
+
+    if (!reads_follow_writes(&ctx->candidate))
+        return TIGRIS_ERR_BAD_OPERATOR;
 
     {
         tigris_error_t semantic_error = validate_operator_semantics(&ctx->candidate);

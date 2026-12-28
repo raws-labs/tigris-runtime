@@ -417,6 +417,7 @@ static void build_staged_plan(uint8_t *buf)
     plan_builder_t builder = plan_builder_begin(buf, STAGED_PLAN_SIZE, TIGRIS_SCHEMA_VERSION);
     tigris_file_header_t *hdr = builder.header;
     hdr->num_tensors = 1;
+    hdr->num_model_inputs = 1;
     hdr->num_ops = 9;
     hdr->num_stages = 2;
     hdr->num_weights = 1;
@@ -434,6 +435,7 @@ static void build_staged_plan(uint8_t *buf)
         (tigris_tensor_t *)(buf + STAGED_TENSORS_OFF);
     tensor->size_bytes = sizeof(float);
     tensor->ndim = 4;
+    tensor->flags = TIGRIS_TENSOR_MODEL_INPUT;
     tensor->dtype = 1;
     tensor->quant_param_idx = TIGRIS_NO_QUANT_PARAM;
     int32_t *shape = (int32_t *)(buf + STAGED_SHAPES_OFF);
@@ -610,7 +612,8 @@ static uint32_t align4(uint32_t value)
     return (value + 3u) & ~3u;
 }
 
-/* Stages of one Relu each, stage i on its own tensor i of the given rank. With
+/* Stages of one Relu each, stage i on its own tensor i of the given rank, an
+ * input of its graph. With
  * graph_count > 0 the plan has a subgraph section whose graph g starts at
  * stage graph_first[g]; no operator runs the subgraphs, as the loader needs
  * none to check their stage ranges. */
@@ -621,7 +624,7 @@ static uint8_t *build_chain_plan(uint16_t stage_count, uint8_t ndim, const uint1
     const uint32_t ops_off = tensors_off + (uint32_t)stage_count * sizeof(tigris_tensor_t);
     const uint32_t stages_off = align4(ops_off + (uint32_t)stage_count * sizeof(tigris_op_t));
     const uint32_t index_off = stages_off + (uint32_t)stage_count * sizeof(tigris_stage_t);
-    const uint32_t shapes_off = align4(index_off + 5u * stage_count * (uint32_t)sizeof(uint16_t));
+    const uint32_t shapes_off = align4(index_off + 6u * stage_count * (uint32_t)sizeof(uint16_t));
     const uint32_t strings_off = shapes_off + 4u * stage_count * (uint32_t)sizeof(int32_t);
     const uint32_t graphs_off = align4(strings_off + 1u);
     const uint32_t plan_size = graphs_off +
@@ -634,6 +637,8 @@ static uint8_t *build_chain_plan(uint16_t stage_count, uint8_t ndim, const uint1
     plan_builder_t builder = plan_builder_begin(buf, plan_size, TIGRIS_SCHEMA_VERSION);
     tigris_file_header_t *hdr = builder.header;
     hdr->num_tensors = stage_count;
+    hdr->model_io_off = 5u * stage_count;
+    hdr->num_model_inputs = (uint8_t)(graph_count > 1u ? graph_first[1] : stage_count);
     hdr->num_ops = stage_count;
     hdr->num_stages = stage_count;
     plan_builder_section(&builder, 0u, TIGRIS_SEC_TENSORS, tensors_off);
@@ -658,6 +663,7 @@ static uint8_t *build_chain_plan(uint16_t stage_count, uint8_t ndim, const uint1
         tensors[i].shape_off = (uint16_t)(4u * i);
         tensors[i].ndim = ndim;
         tensors[i].dtype = 1;
+        tensors[i].flags = i < hdr->num_model_inputs ? TIGRIS_TENSOR_MODEL_INPUT : 0u;
         tensors[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
         ops[i].op_type = TIGRIS_OP_RELU;
         ops[i].num_inputs = 1;
@@ -680,6 +686,7 @@ static uint8_t *build_chain_plan(uint16_t stage_count, uint8_t ndim, const uint1
         indices[5u * i + 2u] = i;
         indices[5u * i + 3u] = i;
         indices[5u * i + 4u] = i;
+        indices[5u * stage_count + i] = i;
     }
     if (graph_count) {
         const uint16_t count = graph_count;
@@ -689,10 +696,38 @@ static uint8_t *build_chain_plan(uint16_t stage_count, uint8_t ndim, const uint1
             uint16_t end = g + 1u < graph_count ? graph_first[g + 1u] : stage_count;
             graphs[g].first_stage = graph_first[g];
             graphs[g].num_stages = (uint16_t)(end - graph_first[g]);
+            graphs[g].inputs_off = (uint16_t)(5u * stage_count + graph_first[g]);
+            graphs[g].inputs_count = graphs[g].num_stages;
         }
     }
     *out_size = plan_size;
     return buf;
+}
+
+static void test_reads_follow_writes(void)
+{
+    printf("  test_reads_follow_writes...\n");
+    static const char *const what[3] = {"both stages read a model input", "a stage input nothing wrote is refused",
+                                        "an operator input the stage does not list is refused"};
+    for (int damage = 0; damage < 3; damage++) {
+        uint32_t size = 0;
+        tigris_plan_t plan;
+        uint8_t *buf = build_chain_plan(2u, 4u, NULL, 0u, &size);
+        TEST_ASSERT(buf != NULL, "plan allocation");
+        if (!buf)
+            return;
+        tigris_file_header_t *hdr = (tigris_file_header_t *)buf;
+        const tigris_section_entry_t *dir = (const tigris_section_entry_t *)(buf + hdr->section_dir_off);
+        if (damage == 1) {
+            hdr->num_model_inputs = 1;
+            ((tigris_tensor_t *)(buf + dir[0].offset))[1].flags = 0;
+        } else if (damage == 2) {
+            ((tigris_stage_t *)(buf + dir[2].offset))[1].inputs_count = 0;
+        }
+        TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), damage ? TIGRIS_ERR_BAD_OPERATOR : TIGRIS_OK,
+                       what[damage]);
+        free(buf);
+    }
 }
 
 /* Marks stages head .. head + len - 1 of a build_chain_plan plan as one chain. */
@@ -802,6 +837,7 @@ static uint8_t *build_band_chain_plan(band_pool_t window, uint8_t second, uint16
     plan_builder_t builder = plan_builder_begin(buf, plan_size, TIGRIS_SCHEMA_VERSION);
     tigris_file_header_t *hdr = builder.header;
     hdr->num_tensors = 4;
+    hdr->num_model_inputs = 1;
     hdr->num_ops = 3;
     hdr->num_stages = 2;
     plan_builder_section(&builder, 0u, TIGRIS_SEC_TENSORS, tensors_off);
@@ -830,6 +866,7 @@ static uint8_t *build_band_chain_plan(band_pool_t window, uint8_t second, uint16
         tensors[i].dtype = 1;
         tensors[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
     }
+    tensors[0].flags = TIGRIS_TENSOR_MODEL_INPUT;
     tensors[1].shape_off = 4;
     tensors[1].size_bytes = 4u * (uint32_t)pooled_w * (uint32_t)sizeof(float);
 
@@ -1684,6 +1721,7 @@ static uint8_t *build_many_stage_plan(uint16_t stage_count, uint32_t *out_size)
     plan_builder_t builder = plan_builder_begin(buf, plan_size, TIGRIS_SCHEMA_VERSION);
     tigris_file_header_t *hdr = builder.header;
     hdr->num_tensors = 1;
+    hdr->num_model_inputs = 1;
     hdr->num_ops = stage_count;
     hdr->num_stages = stage_count;
 
@@ -1698,6 +1736,7 @@ static uint8_t *build_many_stage_plan(uint16_t stage_count, uint32_t *out_size)
     tigris_tensor_t *tensor = (tigris_tensor_t *)(buf + tensors_off);
     tensor->size_bytes = sizeof(float);
     tensor->ndim = 1;
+    tensor->flags = TIGRIS_TENSOR_MODEL_INPUT;
     tensor->dtype = 1;
     tensor->quant_param_idx = TIGRIS_NO_QUANT_PARAM;
     *(int32_t *)(buf + shapes_off) = 1;
@@ -1716,6 +1755,7 @@ static uint8_t *build_many_stage_plan(uint16_t stage_count, uint32_t *out_size)
         ops[i].bias_idx = TIGRIS_NO_WEIGHT;
         stages[i].ops_off = (uint16_t)(2u * stage_count + i);
         stages[i].ops_count = 1;
+        stages[i].inputs_count = 1;
         stages[i].tile_plan_idx = TIGRIS_NO_TILE_PLAN;
         stages[i].chain_id = TIGRIS_NO_CHAIN;
         indices[2u * stage_count + i] = i;
@@ -1963,6 +2003,8 @@ static void build_transpose_plan(uint8_t *buf)
     tigris_stage_t *stage = (tigris_stage_t *)(buf + TRANSPOSE_STAGES_OFF);
     stage->ops_off = 4;
     stage->ops_count = 1;
+    stage->inputs_off = 2;
+    stage->inputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -4242,8 +4284,8 @@ static void build_semantic_plan(
     hdr->num_tensors = 3;
     hdr->num_ops = 1;
     hdr->num_stages = 1;
-    hdr->model_io_off = 3;
-    hdr->num_model_inputs = 1;
+    hdr->model_io_off = 0;
+    hdr->num_model_inputs = 2;
     hdr->num_model_outputs = 1;
 
     plan_builder_section(&builder, 0u, TIGRIS_SEC_TENSORS, SEMANTIC_TENSORS_OFF);
@@ -4264,6 +4306,7 @@ static void build_semantic_plan(
     }
     tensors[0].flags = TIGRIS_TENSOR_MODEL_INPUT;
     tensors[1].flags = TIGRIS_TENSOR_MODEL_OUTPUT;
+    tensors[2].flags = TIGRIS_TENSOR_MODEL_INPUT;
 
     tigris_op_t *op = (tigris_op_t *)(buf + SEMANTIC_OPS_OFF);
     op->op_type = (uint8_t)op_type;
@@ -4284,6 +4327,8 @@ static void build_semantic_plan(
     tigris_stage_t *stage = (tigris_stage_t *)(buf + SEMANTIC_STAGES_OFF);
     stage->ops_off = 5;
     stage->ops_count = 1;
+    stage->inputs_off = 0;
+    stage->inputs_count = 2;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -5179,6 +5224,7 @@ static void build_gru_plan(uint8_t *buf, int time_major)
     op->weight_idx = op->bias_idx = TIGRIS_NO_WEIGHT;
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 248);
     stage->ops_off = 4; stage->ops_count = 1;
+    stage->inputs_off = 5; stage->inputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
     const uint16_t indices[8] = {0, 1, 2, 3, 0, 0, 1, 2};
@@ -5380,6 +5426,7 @@ static void build_stateless_lstm_plan(uint8_t *buf, int time_major)
     op->weight_idx = op->bias_idx = TIGRIS_NO_WEIGHT;
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 248);
     stage->ops_off = 4; stage->ops_count = 1;
+    stage->inputs_off = 5; stage->inputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
     const uint16_t indices[9] = {0, 1, 2, 3, 0, 0, 1, 2, 3};
@@ -5998,6 +6045,8 @@ static void build_conv_transpose_plan(uint8_t *buf)
     tigris_stage_t *stage = (tigris_stage_t *)(buf + CONVT_STAGES_OFF);
     stage->ops_off = 4;
     stage->ops_count = 1;
+    stage->inputs_off = 2;
+    stage->inputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -6150,6 +6199,8 @@ static void build_conv_transpose_quant_plan(uint8_t *buf, uint16_t num_channels)
     tigris_stage_t *stage = (tigris_stage_t *)(buf + CONVTQ_STAGES_OFF);
     stage->ops_off = 4;
     stage->ops_count = 1;
+    stage->inputs_off = 2;
+    stage->inputs_count = 1;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
 
@@ -6974,6 +7025,7 @@ static void build_movement_plan(uint8_t *buf, const movement_golden_t *gold)
     op->act_min = -128; op->act_max = 127;
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 232);
     stage->ops_off = 3; stage->ops_count = 1;
+    stage->inputs_off = 4; stage->inputs_count = h->num_model_inputs;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN;
     stage->chain_id = TIGRIS_NO_CHAIN;
     uint16_t *indices = (uint16_t *)(buf + 260);
@@ -7023,6 +7075,7 @@ static void test_runtime_index_contract(void)
         tigris_op_attribute_t *attr = (tigris_op_attribute_t *)(buf + 1156);
         h->num_model_inputs = 2u;
         io[5] = 1u; io[6] = 2u;
+        ((tigris_stage_t *)(buf + 232))->inputs_count = 2u;
         t[1].flags = TIGRIS_TENSOR_MODEL_INPUT;
         t[1].dtype = 6u;
         t[1].iface_dtype = 7u;
@@ -7198,6 +7251,7 @@ static void build_bool_plan(uint8_t *buf, const bool_golden_t *gold)
     op->act_min = -128; op->act_max = 127;
     tigris_stage_t *stage = (tigris_stage_t *)(buf + 280);
     stage->ops_off = 39; stage->ops_count = 1;
+    stage->inputs_off = 40; stage->inputs_count = gold->inputs;
     stage->tile_plan_idx = TIGRIS_NO_TILE_PLAN; stage->chain_id = TIGRIS_NO_CHAIN;
     uint16_t *qh = (uint16_t *)(buf + 544);
     qh[0] = 4; qh[1] = 1;
@@ -8046,6 +8100,7 @@ int main(void)
     test_lone_band_op();
     test_chain_member_runs_from_its_head();
     test_stage_schedule_guards();
+    test_reads_follow_writes();
     test_schema_v5_many_stage_schedule();
     test_compressed_block_guards();
     test_cross_reference_guards();

@@ -328,9 +328,10 @@ typedef enum {
     TIGRIS_OP_SVDF                       = 85,
     /* Sequence, hidden state and cell state in; hidden sequence and both
      * states out. Constants: input weights, recurrent weights and biases of
-     * gates i, f, c, o, twelve in all. A float32 LSTM with the sequence as its
-     * only input keeps no state between runs: it starts from two more
-     * constants, the initial hidden and cell state, or from zero without. */
+     * gates i, f, c, o, twelve in all. The plan keeps the states between runs,
+     * or for a float32 LSTM they are plain tensors. With the sequence as its
+     * only input a float32 LSTM starts from two more constants, the initial
+     * hidden and cell state, or from zero without. */
     TIGRIS_OP_LSTM                       = 86,
     /* A one-element bool condition, then operands; runs the then or the else
      * subgraph on copies of the operands and copies its results out. */
@@ -357,7 +358,8 @@ typedef enum {
      * outputs, the final hidden state [batch, hidden] and working memory
      * [batch, 2 * hidden] out. Constants: weights [3 * hidden, features],
      * recurrent weights [3 * hidden, hidden] and biases [6 * hidden] of gates
-     * z, r, h, then the initial hidden state [batch, hidden], zero when absent. */
+     * z, r, h. The initial hidden state [batch, hidden] is a second input, a
+     * fourth constant or, without either, zero. */
     TIGRIS_OP_GRU                        = 93,
     /* max(0, min(1, alpha * x + beta)), as ONNX HardSigmoid. An int8 entry
      * dequantizes the code, computes it in float32 and quantizes the result

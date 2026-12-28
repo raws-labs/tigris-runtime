@@ -998,7 +998,7 @@ static void test_gru(void)
             all[a][i] = (float)((int32_t)(seed >> 9) % 2000) / 1000.0f - 1.0f;
         }
 
-    tigris_tensor_t tensors[4];
+    tigris_tensor_t tensors[5];
     int32_t shapes[10] = {GRU_B, GRU_S, GRU_F, GRU_B, GRU_S, GRU_H, GRU_B, GRU_H, GRU_B, 2 * GRU_H};
     const uint8_t ndims[4] = {3, 3, 2, 2};
     uint16_t offsets[4] = {0, 3, 6, 8};
@@ -1009,7 +1009,7 @@ static void test_gru(void)
         tensors[i].shape_off = offsets[i]; tensors[i].ndim = ndims[i];
         tensors[i].dtype = 1; tensors[i].size_bytes = numel * 4u;
     }
-    uint16_t indices[5] = {0, 1, 2, 3, 0};
+    uint16_t indices[6] = {0, 1, 2, 3, 0, 4};
 
     _Alignas(4) uint8_t blob[sizeof(w) + sizeof(r) + sizeof(b) + sizeof(h0)];
     tigris_weight_entry_t weights[4];
@@ -1073,6 +1073,18 @@ static void test_gru(void)
             TEST_ASSERT_NEAR(h[i], h_ref[GRU_H + i], 1e-5f, "GRU band state");
         for (size_t i = 0; i < GRU_S * GRU_H; i++)
             TEST_ASSERT_NEAR(y[i], y_ref[GRU_S * GRU_H + i], 1e-5f, "GRU band sequence");
+        /* The same row with the initial state as an input, which comes banded. */
+        void *given[5] = {ptrs[0], y, h, work, h0 + GRU_H};
+        tensors[4] = tensors[2];
+        op.num_inputs = 2; op.inputs_off = 4;
+        attrs[0].data_len = 6;
+        mem.tensor_ptrs = given; mem.num_tensors = 5;
+        memset(h, 0, sizeof(h));
+        TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "GRU state input dispatch");
+        for (size_t i = 0; i < GRU_H; i++)
+            TEST_ASSERT_NEAR(h[i], h_ref[GRU_H + i], 1e-5f, "GRU from a state input");
+        op.num_inputs = 1; op.inputs_off = 0;
+        attrs[0].data_len = 8;
     }
     /* Without the initial state the hidden state starts at zero. */
     attr_data[6] = 0xFF; attr_data[7] = 0xFF;
@@ -1161,7 +1173,7 @@ static void test_lstm_without_state(void)
             all[a][i] = (float)((int32_t)(seed >> 9) % 2000) / 1000.0f - 1.0f;
         }
 
-    tigris_tensor_t tensors[4];
+    tigris_tensor_t tensors[6];
     int32_t shapes[10] = {LSTM_B, LSTM_S, LSTM_F, LSTM_B, LSTM_S, LSTM_H, LSTM_B, LSTM_H,
                           LSTM_B, LSTM_H};
     const uint8_t ndims[4] = {3, 3, 2, 2};
@@ -1173,7 +1185,7 @@ static void test_lstm_without_state(void)
         tensors[i].shape_off = offsets[i]; tensors[i].ndim = ndims[i];
         tensors[i].dtype = 1; tensors[i].size_bytes = numel * 4u;
     }
-    uint16_t indices[4] = {0, 1, 2, 3};
+    uint16_t indices[7] = {0, 1, 2, 3, 0, 4, 5};
 
     _Alignas(4) uint8_t blob[sizeof(w_in) + sizeof(w_rec) + sizeof(bias) + sizeof(h0) + sizeof(c0)];
     tigris_weight_entry_t weights[14];
@@ -1249,6 +1261,20 @@ static void test_lstm_without_state(void)
     }
     for (size_t i = 0; i < LSTM_S * LSTM_H; i++)
         TEST_ASSERT_NEAR(y[i], y_ref[LSTM_S * LSTM_H + i], 1e-5f, "LSTM band sequence");
+    /* The same row with both initial states as inputs, which come banded. */
+    void *given[6] = {ptrs[0], y, h, c, h0 + LSTM_H, c0 + LSTM_H};
+    tensors[4] = tensors[2]; tensors[5] = tensors[3];
+    op.num_inputs = 3; op.inputs_off = 4;
+    attrs[0].data_len = 24;
+    mem.tensor_ptrs = given; mem.num_tensors = 6;
+    memset(h, 0, sizeof(h));
+    memset(c, 0, sizeof(c));
+    TEST_ASSERT(tigris_dispatch_kernel(&plan, &op, 0, &mem, NULL) == 0, "LSTM state input dispatch");
+    for (size_t i = 0; i < LSTM_H; i++) {
+        TEST_ASSERT_NEAR(h[i], h_ref[LSTM_H + i], 1e-5f, "LSTM hidden state from inputs");
+        TEST_ASSERT_NEAR(c[i], c_ref[LSTM_H + i], 1e-5f, "LSTM cell state from inputs");
+    }
+    op.num_inputs = 1; op.inputs_off = 0;
     /* Without the initial constants both states start at zero. */
     ptrs[0] = x;
     memset(&mem, 0, sizeof(mem));

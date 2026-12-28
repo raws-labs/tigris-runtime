@@ -701,10 +701,11 @@ static tigris_error_t validate_contract_svdf(const tigris_plan_t *plan,
  * major), hidden and cell state [batch, units] in; the hidden sequence and
  * both states out. Weights [units, features] then [units, units], four of
  * each, and four biases [units]. Float32 throughout, or int8 sequence and
- * hidden state with an int16 cell, int8 weights and int32 biases. A float32
- * Lstm may take the sequence alone and keep no state: its states out are
- * plain tensors, and two more constants [batch, units], when listed, hold the
- * initial hidden and cell state. */
+ * hidden state with an int16 cell, int8 weights and int32 biases. The plan
+ * keeps the four states between runs, or for a float32 Lstm all four are plain
+ * tensors. A float32 Lstm may also take the sequence alone: its states out are
+ * plain tensors then, and two more constants [batch, units], when listed, hold
+ * the initial hidden and cell state. */
 static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
                                          const tigris_op_t *op, uint16_t op_index)
 {
@@ -744,7 +745,8 @@ static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
     const int32_t *ys = tigris_tensor_shape(plan, y);
     const int32_t batch = time_major ? xs[1] : xs[0];
     const int32_t units = ys[2];
-    if (xs[0] != ys[0] || xs[1] != ys[1])
+    const uint32_t kind = stateful ? plan->tensors[ins[1]].flags & TIGRIS_TENSOR_STATE : 0u;
+    if (xs[0] != ys[0] || xs[1] != ys[1] || (quantized && kind == 0u))
         return TIGRIS_ERR_BAD_OPERATOR;
     for (uint8_t i = 1u; i < 3u; i++) {
         const tigris_tensor_t *kept = &plan->tensors[outs[i]];
@@ -752,8 +754,8 @@ static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
         const int32_t *hs = tigris_tensor_shape(plan, held);
         const uint8_t dtype = quantized ? (i == 1u ? 3u : 5u) : 1u;
         if (held->ndim != 2u || held->dtype != dtype || hs[0] != batch || hs[1] != units ||
-            (stateful && ((held->flags & TIGRIS_TENSOR_STATE) == 0u ||
-                          (kept->flags & TIGRIS_TENSOR_STATE) == 0u)) ||
+            (stateful && ((held->flags & TIGRIS_TENSOR_STATE) != kind ||
+                          (kept->flags & TIGRIS_TENSOR_STATE) != kind)) ||
             kept->dtype != dtype || !tigris_tensor_shapes_equal(plan, held, kept))
             return TIGRIS_ERR_BAD_OPERATOR;
     }
@@ -772,8 +774,8 @@ static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
  * when time major) in; the hidden sequence in the same order when there are
  * three outputs, the hidden state [batch, hidden] and working memory [batch,
  * 2 * hidden] out. Weights [3 * hidden, features] and [3 * hidden, hidden],
- * biases [6 * hidden], then optionally the initial state [batch, hidden]. There
- * is no int8 Gru. */
+ * biases [6 * hidden]. The initial state [batch, hidden] is a second input, a
+ * fourth constant or zero. There is no int8 Gru. */
 static tigris_error_t validate_contract_gru(const tigris_plan_t *plan,
                                          const tigris_op_t *op, uint16_t op_index)
 {
@@ -781,7 +783,7 @@ static tigris_error_t validate_contract_gru(const tigris_plan_t *plan,
     uint8_t constants_len = 0u;
     if (!op_has_no_weights(op) || !params ||
         !tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_CONSTANTS, &constants_len) ||
-        (constants_len != 6u && constants_len != 8u))
+        (constants_len != 6u && (constants_len != 8u || op->num_inputs != 1u)))
         return TIGRIS_ERR_BAD_OPERATOR;
     const uint16_t *ins = tigris_op_inputs(plan, op);
     const uint16_t *outs = tigris_op_outputs(plan, op);
@@ -799,7 +801,8 @@ static tigris_error_t validate_contract_gru(const tigris_plan_t *plan,
     const int32_t *ws = tigris_tensor_shape(plan, work);
     const int32_t batch = time_major ? xs[1] : xs[0];
     const uint64_t units = (uint64_t)hs[1];
-    if (hs[0] != batch || ws[0] != batch || (uint64_t)ws[1] != 2u * units)
+    if (hs[0] != batch || ws[0] != batch || (uint64_t)ws[1] != 2u * units ||
+        (op->num_inputs == 2u && !tigris_tensor_shapes_equal(plan, &plan->tensors[ins[1]], h)))
         return TIGRIS_ERR_BAD_OPERATOR;
     if (first) {
         const tigris_tensor_t *y = &plan->tensors[outs[0]];

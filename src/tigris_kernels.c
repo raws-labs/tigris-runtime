@@ -579,7 +579,7 @@ static int kern_gelu(
     float *Y;
     uint32_t n = pointwise_f32_begin(plan, op, mem, &X, &Y);
     for (uint32_t i = 0; i < n; i++)
-        Y[i] = tigris_gelu(X[i], mode[0]);
+        Y[i] = tigris_gelu(X[i], mode[0], tanhf, erfcf);
     return 0;
 }
 

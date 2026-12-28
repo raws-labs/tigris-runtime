@@ -17,6 +17,16 @@
 #define TIGRIS_FIXED_ONE_Q61 ((uint64_t)1u << 61)
 #define TIGRIS_FIXED_ONE_Q62 ((uint64_t)1u << 62)
 
+/** x in Q48, cut off, for x from 0 to 64. Two 32-bit conversions, because the
+ * compiler's 64-bit one computes in software doubles. */
+static inline uint64_t tigris_fixed_q48(float x)
+{
+    float q25 = x * 33554432.0f;
+    uint32_t high = (uint32_t)q25;
+    float rest = (q25 - (float)high) * 8388608.0f;
+    return ((uint64_t)high << 23) + (uint32_t)rest;
+}
+
 /** exp(-x) for x in Q48 below 2^55, as the returned Q62 value in [1, 2]
  * times 2^-*halvings. */
 static inline uint64_t tigris_fixed_exp_minus(uint64_t x, uint32_t *halvings)
@@ -27,19 +37,23 @@ static inline uint64_t tigris_fixed_exp_minus(uint64_t x, uint32_t *halvings)
         426088u, 53261u, 5918u, 592u, 54u
     };
     const uint64_t ln2 = 195103586505167u;     /* Q48 */
-    const uint64_t inverse_ln2 = 1549082004u;  /* Q30 */
+    const uint32_t inverse_ln2 = 1549082004u;  /* Q30 */
     /* x = n ln 2 - r with r in [0, ln 2); the product is at most one short. */
-    uint32_t n = (uint32_t)(((x >> 28) * inverse_ln2) >> 50);
-    while (((uint64_t)n * ln2) < x) {
+    uint32_t n = (uint32_t)(((uint64_t)(uint32_t)(x >> 28) * inverse_ln2) >> 50);
+    uint64_t multiple = (uint64_t)n * ln2;
+    while (multiple < x) {
+        multiple += ln2;
         n++;
     }
-    uint64_t r = (((uint64_t)n * ln2) - x) >> 16; /* Q32 */
-    uint64_t sum = inverse_factorial[10];
+    /* r and every partial sum stay below 1.5 in Q31 and 0.7 in Q32, so each
+     * step is one 32 by 32 bit multiplication. */
+    uint32_t r = (uint32_t)((multiple - x) >> 16); /* Q32 */
+    uint32_t sum = inverse_factorial[10];
     for (uint32_t k = 10u; k > 0u; k--) {
-        sum = inverse_factorial[k - 1u] + ((sum * r) >> 32);
+        sum = inverse_factorial[k - 1u] + (uint32_t)(((uint64_t)sum * r) >> 32);
     }
     *halvings = n;
-    return TIGRIS_FIXED_ONE_Q62 + ((sum * r) >> 1);
+    return TIGRIS_FIXED_ONE_Q62 + (((uint64_t)sum * r) >> 1);
 }
 
 /** exp(x) for x <= 0, within 0.52 units in the last place; 0 below -64. */
@@ -48,8 +62,7 @@ static inline float tigris_fixed_exp(float x)
     float value = 0.0f;
     if (x >= -64.0f) {
         uint32_t halvings;
-        float q48 = -x * 281474976710656.0f;
-        uint32_t q30 = (uint32_t)(tigris_fixed_exp_minus((uint64_t)q48, &halvings) >> 32);
+        uint32_t q30 = (uint32_t)(tigris_fixed_exp_minus(tigris_fixed_q48(-x), &halvings) >> 32);
         value = (float)q30 * (1.0f / 1073741824.0f);
         while (halvings >= 16u) {
             value *= 1.0f / 65536.0f;
@@ -76,8 +89,7 @@ static inline float tigris_fixed_tanh(float x)
     if (magnitude < 10.0f) {
         /* (1 - e) / (1 + e) with e = exp(-2 |x|). */
         uint32_t halvings;
-        float q48 = magnitude * 562949953421312.0f;
-        uint64_t e = tigris_fixed_exp_minus((uint64_t)q48, &halvings);
+        uint64_t e = tigris_fixed_exp_minus(tigris_fixed_q48(2.0f * magnitude), &halvings);
         e >>= halvings;
         uint32_t numerator = (uint32_t)((TIGRIS_FIXED_ONE_Q62 - e) >> 31);
         uint32_t denominator = (uint32_t)((TIGRIS_FIXED_ONE_Q62 + e) >> 32);

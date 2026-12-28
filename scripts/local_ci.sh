@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 #
-# Run the three tigris-runtime gate checks locally, the same way Runtime CI
+# Run the tigris-runtime gate checks locally, the same way Runtime CI
 # runs them, so a tiling/roll branch fails on the developer's machine instead
 # of only in CI on push:
 #
 #   1. stack usage        (scripts/check_stack_usage.py + check_workspace_link.py)
 #   2. static analysis    (scripts/check_static_analysis.py, pinned Cppcheck 2.21.1)
 #   3. coverage floors    (scripts/check_coverage.py, pinned gcc-13/gcov-13)
+#   4. loader fuzz        (scripts/fuzz.sh, one minute, ten with --strict)
 #
 # Usage:
 #   scripts/local_ci.sh                 run every check the local toolchain allows
@@ -32,6 +33,7 @@ CPPCHECK_COMMIT="904cfdcf774c44b17db789c8a212e2f1c69fc833"
 STACK_MAX_FRAME=1024
 COVERAGE_CC="gcc-13"
 COVERAGE_GCOV="gcov-13"
+FUZZ_SECONDS=60
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -40,7 +42,7 @@ STRICT=0
 BUILD_CPPCHECK=0
 for arg in "$@"; do
   case "$arg" in
-    --strict) STRICT=1 ;;
+    --strict) STRICT=1; FUZZ_SECONDS=600 ;;
     --build-cppcheck) BUILD_CPPCHECK=1 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -121,6 +123,13 @@ if have "$COVERAGE_CC" && have "$COVERAGE_GCOV" && have cmake; then
   if run_coverage; then pass "coverage floors"; else fail "coverage floors"; fi
 else
   skip "coverage floors" "$COVERAGE_CC/$COVERAGE_GCOV not found (floors are calibrated to them)"
+fi
+
+echo "== loader fuzz =="
+if have clang; then
+  if scripts/fuzz.sh "$FUZZ_SECONDS"; then pass "loader fuzz"; else fail "loader fuzz"; fi
+else
+  skip "loader fuzz" "clang not found"
 fi
 
 echo

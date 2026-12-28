@@ -200,24 +200,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: mkdir -p fuzz-artifacts
-      - run: python3 test/make_fuzz_corpus.py fuzz-corpus
-      - run: >-
-          clang -std=c11 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off
-          -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
-          -Iinclude test/fuzz_loader.c src/tigris_loader.c src/tigris_band.c
-          -o fuzz-loader
-      - run: >-
-          ./fuzz-loader fuzz-corpus -max_total_time=20 -timeout=2
-          -artifact_prefix=fuzz-artifacts/
-        env:
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      - run: scripts/fuzz.sh 20
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: loader-fuzz-artifacts
-          path: fuzz-artifacts/
+          path: build-fuzz/artifacts/
           if-no-files-found: ignore
 
   cortex-m:

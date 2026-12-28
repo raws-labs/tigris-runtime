@@ -147,14 +147,15 @@ the harness emitted by `tigris codegen`.
 
 ### Local gate checks before pushing
 
-CI enforces three gates that `ctest` does not: stack-frame budgets, the MISRA
-static-analysis baseline, and per-file coverage floors. Run them locally the
+CI enforces four gates that `ctest` does not: stack-frame budgets, the MISRA
+static-analysis baseline, per-file coverage floors, and a short fuzz run that
+loads damaged plans and runs the accepted ones. Run them locally the
 same way CI does, so a tiling or roll change fails on your machine instead of
 only after a push:
 
 ```bash
 scripts/local_ci.sh                 # run every gate the local toolchain allows
-scripts/local_ci.sh --strict        # count a skipped gate as a failure
+scripts/local_ci.sh --strict        # count a skipped gate as a failure, fuzz for 10 minutes
 scripts/local_ci.sh --build-cppcheck # build+cache the pinned Cppcheck, then run
 ```
 

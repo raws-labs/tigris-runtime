@@ -21,7 +21,8 @@
 struct tigris_host {
     tigris_plan_t plan;
     tigris_mem_t mem;
-    tigris_kernel_fn dispatch;
+    tigris_kernel_fn kernels;      /* of the plan's dtype */
+    tigris_kernel_fn dispatch;     /* what runs call: kernels, or no_kernel */
     tigris_exec_stats_t stats;
     void *plan_allocation;
     void *fast_allocation;
@@ -34,6 +35,13 @@ struct tigris_host {
     uint32_t trace_capacity;
     uint32_t trace_count;          /* events the last run emitted */
 };
+
+static int no_kernel(const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
+                     tigris_mem_t *mem, void *user_ctx)
+{
+    (void)plan; (void)op; (void)op_index; (void)mem; (void)user_ctx;
+    return 0;
+}
 
 static void record_event(const tigris_trace_event_t *event, void *ctx)
 {
@@ -57,7 +65,7 @@ static void *allocate_aligned(uint32_t size, void **allocation)
     return (void *)((address + alignment - 1u) & ~(uintptr_t)(alignment - 1u));
 }
 
-uint32_t tigris_host_abi(void) { return 3u; }
+uint32_t tigris_host_abi(void) { return 4u; }
 const char *tigris_host_version(void) { return TIGRIS_HOST_VERSION; }
 
 void tigris_host_destroy(tigris_host_t *host)
@@ -154,7 +162,8 @@ const char *tigris_host_create(
             goto fail;
         }
     }
-    host->dispatch = dtype == TIGRIS_DTYPE_FLOAT32 ? tigris_dispatch_kernel : tigris_dispatch_kernel_s8;
+    host->kernels = dtype == TIGRIS_DTYPE_FLOAT32 ? tigris_dispatch_kernel : tigris_dispatch_kernel_s8;
+    host->dispatch = host->kernels;
     *out = host;
     return NULL;
 fail:
@@ -366,6 +375,12 @@ uint64_t tigris_host_metric(const tigris_host_t *host, uint32_t metric)
     case TIGRIS_HOST_TENSOR_ALIGN: return TIGRIS_TENSOR_ALIGN;
     default: return 0u;
     }
+}
+
+void tigris_host_skip_kernels(tigris_host_t *host, int skip)
+{
+    if (host)
+        host->dispatch = skip && host->plan.num_subgraphs == 0u ? no_kernel : host->kernels;
 }
 
 void tigris_host_trace_buffer(tigris_host_t *host, void *events, uint32_t capacity)

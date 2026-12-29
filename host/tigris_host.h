@@ -65,6 +65,10 @@ enum {
 /* Peaks cover execution arenas, not process memory. Metrics 5 to 10 describe
  * the last run. */
 TIGRIS_HOST_API uint64_t tigris_host_metric(const tigris_host_t *host, uint32_t metric);
+/* With skip nonzero the next runs move every tensor but compute nothing: their
+ * metrics and events are those of a full run, their outputs undefined. A plan
+ * with control flow still computes, as its values choose what runs. */
+TIGRIS_HOST_API void tigris_host_skip_kernels(tigris_host_t *host, int skip);
 /* Records the next runs' execution events into a caller-owned array of
  * `capacity` tigris_trace_event_t records (include/tigris_trace.h); NULL or a
  * zero capacity stops recording. A run never writes past `capacity`, and

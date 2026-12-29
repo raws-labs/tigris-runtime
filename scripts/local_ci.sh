@@ -7,7 +7,8 @@
 #   1. stack usage        (scripts/check_stack_usage.py + check_workspace_link.py)
 #   2. static analysis    (scripts/check_static_analysis.py, pinned Cppcheck 2.21.1)
 #   3. coverage floors    (scripts/check_coverage.py, pinned gcc-13/gcov-13)
-#   4. loader fuzz        (scripts/fuzz.sh, one minute, ten with --strict)
+#   4. sanitizers         (ctest under ASan and UBSan)
+#   5. loader fuzz        (scripts/fuzz.sh, one minute, ten with --strict)
 #
 # Usage:
 #   scripts/local_ci.sh                 run every check the local toolchain allows
@@ -62,10 +63,10 @@ python3 scripts/check_coverage.py --self-test
 echo "== stack usage =="
 run_stack() {
   cmake -S . -B build-stack -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
-        -DTIGRIS_STACK_USAGE=ON >/dev/null
+        -DTIGRIS_STACK_USAGE=ON >/dev/null || return 1
   cmake --build build-stack \
         --target tigris_runtime cmsis_adapter_compile explicit_workspace_link_smoke \
-        --parallel >/dev/null
+        --parallel >/dev/null || return 1
   python3 scripts/check_stack_usage.py --max-frame "$STACK_MAX_FRAME" build-stack &&
     python3 scripts/check_workspace_link.py build-stack/explicit_workspace_link_smoke
 }
@@ -111,11 +112,12 @@ fi
 
 echo "== coverage floors =="
 run_coverage() {
+  # Boards align tensors to 16 or 4 bytes, the host to 32: this build runs the tests at 16.
   cmake -S . -B build-coverage -DCMAKE_BUILD_TYPE=Debug -DTIGRIS_TRACE=ON \
         -DCMAKE_C_COMPILER="$COVERAGE_CC" \
-        -DCMAKE_C_FLAGS="-O0 -g --coverage" \
-        -DCMAKE_EXE_LINKER_FLAGS="--coverage" >/dev/null
-  cmake --build build-coverage --parallel >/dev/null
+        -DCMAKE_C_FLAGS="-O0 -g --coverage -DTIGRIS_TENSOR_ALIGN=16" \
+        -DCMAKE_EXE_LINKER_FLAGS="--coverage" >/dev/null || return 1
+  cmake --build build-coverage --parallel >/dev/null || return 1
   ctest --test-dir build-coverage --output-on-failure >/dev/null || return 1
   python3 scripts/check_coverage.py --gcov "$COVERAGE_GCOV" build-coverage
 }
@@ -123,6 +125,22 @@ if have "$COVERAGE_CC" && have "$COVERAGE_GCOV" && have cmake; then
   if run_coverage; then pass "coverage floors"; else fail "coverage floors"; fi
 else
   skip "coverage floors" "$COVERAGE_CC/$COVERAGE_GCOV not found (floors are calibrated to them)"
+fi
+
+echo "== sanitizers =="
+run_sanitizers() {
+  cmake -S . -B build-sanitize -DCMAKE_BUILD_TYPE=Debug -DTIGRIS_TRACE=ON -DTIGRIS_BUILD_HOST=ON \
+        -DCMAKE_C_COMPILER=clang \
+        -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+        -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" >/dev/null || return 1
+  cmake --build build-sanitize --parallel >/dev/null || return 1
+  ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    ctest --test-dir build-sanitize --output-on-failure
+}
+if have clang && have cmake; then
+  if run_sanitizers; then pass "sanitizers"; else fail "sanitizers"; fi
+else
+  skip "sanitizers" "clang or cmake not found"
 fi
 
 echo "== loader fuzz =="

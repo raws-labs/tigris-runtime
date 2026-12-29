@@ -831,11 +831,12 @@ static uint32_t stage_fast_capacity(const tigris_plan_t *plan,
 /* Drop a dead tensor's buffer. Another tensor may hold the same buffer
  * through an in-place reshape, an op output or a stage input the reshape
  * read; its pointer would read to compaction as a live allocation, so the
- * whole group goes at once. Stage inputs get their slow pointers back after
- * the stage. */
+ * whole group goes at once. With shared = 0 the stage has reshaped nothing in
+ * place, so no other tensor holds the buffer. Stage inputs get their slow
+ * pointers back after the stage. */
 static void release_stage_tensor(const tigris_plan_t *plan,
                                  const tigris_stage_t *stage,
-                                 tigris_mem_t *mem, uint16_t tidx)
+                                 tigris_mem_t *mem, uint16_t tidx, int shared)
 {
     const uint16_t *sops = tigris_stage_ops(plan, stage);
     const uint16_t *sin = tigris_stage_inputs(plan, stage);
@@ -845,6 +846,8 @@ static void release_stage_tensor(const tigris_plan_t *plan,
     if (!dead)
         return;
     mem->tensor_ptrs[tidx] = NULL;
+    if (shared == 0)
+        return;
     for (uint16_t q = 0; q < stage->ops_count; q++) {
         const tigris_op_t *other = &plan->ops[sops[q]];
         const uint16_t *oouts = tigris_op_outputs(plan, other);
@@ -1147,6 +1150,45 @@ static void placement_step(const placement_t *ps, int32_t *j, uint16_t *k, int f
     }
 }
 
+/* Place in allocation order, as the search does until a tensor fits nowhere.
+ * Returns the number placed, with (j, k) at that tensor or j at ops_count. */
+static uint32_t placement_forward(placement_t *ps, int32_t *j, uint16_t *k)
+{
+    const int32_t ops = (int32_t)ps->stage->ops_count;
+    uint32_t placed = 0u;
+    int stuck = 0;
+    *j = -1;
+    while ((stuck == 0) && (*j < ops)) {
+        uint16_t count;
+        const uint16_t *list = placement_group(ps, *j, &count);
+        *k = 0u;
+        while ((stuck == 0) && (*k < count)) {
+            uint16_t t = list[*k];
+            if ((t < ps->plan->header->num_tensors) && (ps->slot[t] == SLOT_NONE) &&
+                (ps->born[t] == placement_born(*j))) {
+                uint32_t up;
+                uint32_t down;
+                placement_advance(ps, ps->born[t]);
+                placement_fit(ps, t, 0, &up, &down);
+                if ((up == PLACE_FAILED) && (down == PLACE_FAILED)) {
+                    stuck = 1;
+                } else {
+                    ps->slot[t] = (int32_t)((up != PLACE_FAILED) ? up : down);
+                    placement_insert(ps, t);
+                    placed++;
+                }
+            }
+            if (stuck == 0) {
+                *k = (uint16_t)(*k + 1u);
+            }
+        }
+        if (stuck == 0) {
+            *j = *j + 1;
+        }
+    }
+    return placed;
+}
+
 /* Plan the stage's offsets in workspace->slot; returns 1 when every tensor has one. */
 static TIGRIS_NOINLINE int place_stage(const tigris_plan_t *plan, const tigris_stage_t *stage,
                                        const tigris_mem_t *mem,
@@ -1178,9 +1220,7 @@ static TIGRIS_NOINLINE int place_stage(const tigris_plan_t *plan, const tigris_s
     } else {
         budget = (count > (UINT32_MAX / PLACE_STEPS_PER_TENSOR))
             ? UINT32_MAX : (count * PLACE_STEPS_PER_TENSOR);
-        if ((stage->inputs_count == 0u) || (placement_entry(&ps, j, k) == UINT16_MAX)) {
-            placement_step(&ps, &j, &k, 1);
-        }
+        steps = placement_forward(&ps, &j, &k);
     }
     while ((j >= -1) && (j < (int32_t)stage->ops_count) && (steps < budget)) {
         uint16_t t = placement_entry(&ps, j, k);
@@ -1541,6 +1581,7 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
     }
 
     /* Execute ops with intra-stage reclamation */
+    int shared = 0;
     for (uint16_t j = 0; j < stage->ops_count; j++) {
         uint16_t op_idx = sops[j];
         const tigris_op_t *op = &plan->ops[op_idx];
@@ -1555,8 +1596,9 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
             uint16_t src = tigris_op_inputs(plan, op)[0];
             if (!mem->tensor_ptrs[outs[0]] && mem->tensor_ptrs[src]) {
                 mem->tensor_ptrs[outs[0]] = mem->tensor_ptrs[src];
+                shared = 1;
                 if (last_use_op[outs[0]] == j)
-                    release_stage_tensor(plan, stage, mem, outs[0]);
+                    release_stage_tensor(plan, stage, mem, outs[0], 1);
                 continue;
             }
         }
@@ -1618,11 +1660,11 @@ static TIGRIS_NOINLINE tigris_exec_error_t exec_stage_normal_impl(
         const uint16_t *ins = tigris_op_inputs(plan, op);
         for (uint8_t k = 0; k < op->num_inputs; k++) {
             if (ins[k] < num_t && last_use_op[ins[k]] == j)
-                release_stage_tensor(plan, stage, mem, ins[k]);
+                release_stage_tensor(plan, stage, mem, ins[k], shared);
         }
         for (uint8_t k = 0; k < op->num_outputs; k++) {
             if (outs[k] < num_t && last_use_op[outs[k]] == j)
-                release_stage_tensor(plan, stage, mem, outs[k]);
+                release_stage_tensor(plan, stage, mem, outs[k], shared);
         }
     }
 

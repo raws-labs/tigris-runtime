@@ -8,6 +8,27 @@
     fprintf(stderr, "failed at line %d: %s\n", __LINE__, #condition); exit(1); \
 } } while (0)
 
+/* Without kernels a run moves the same bytes and emits as many events. */
+static void skip_checks(tigris_host_t *host, const void *const *inputs, const uint32_t *in_size,
+                        void *const *outputs, const uint32_t *out_size)
+{
+    uint64_t full[TIGRIS_HOST_TENSOR_ALIGN];
+    tigris_trace_event_t event;
+    uint32_t count;
+    tigris_host_trace_buffer(host, &event, 1u);
+    CHECK(tigris_host_run(host, inputs, in_size, 1, outputs, out_size, 1) == NULL);
+    count = tigris_host_trace_count(host);
+    for (uint32_t i = 0; i < TIGRIS_HOST_TENSOR_ALIGN; ++i)
+        full[i] = tigris_host_metric(host, i);
+    tigris_host_skip_kernels(host, 1);
+    CHECK(tigris_host_run(host, inputs, in_size, 1, outputs, out_size, 1) == NULL);
+    CHECK(tigris_host_trace_count(host) == count);
+    for (uint32_t i = 0; i < TIGRIS_HOST_TENSOR_ALIGN; ++i)
+        CHECK(tigris_host_metric(host, i) == full[i]);
+    tigris_host_skip_kernels(host, 0);
+    tigris_host_trace_buffer(host, NULL, 0u);
+}
+
 /* A short buffer reports the full event count without overflowing; the first
  * event places the input in input_pool. A buffer of that size holds every
  * event, and their bytes equal the run's counters. */
@@ -140,6 +161,7 @@ static void fixture(const char *name, uint8_t input_pool)
         CHECK(tigris_host_metric(host, TIGRIS_HOST_FAST_PEAK) <=
               tigris_host_metric(host, TIGRIS_HOST_FAST_CAPACITY));
     }
+    skip_checks(host, inputs, &in_size, outputs, &out_size);
     trace_checks(host, inputs, &in_size, outputs, &out_size, input_pool);
     in_size--;
     CHECK(tigris_host_run(host, inputs, &in_size, 1, outputs, &out_size, 1) != NULL);
@@ -221,7 +243,7 @@ static void check_checks(void)
 int main(void)
 {
     tigris_host_t *host = NULL;
-    CHECK(tigris_host_abi() == 3u);
+    CHECK(tigris_host_abi() == 4u);
     CHECK(strlen(tigris_host_version()) > 0u);
     CHECK(tigris_host_create("bad", 3, 0, &host) != NULL && host == NULL);
     CHECK(tigris_host_tensor_count(NULL, 0) == 0u);

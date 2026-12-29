@@ -184,7 +184,7 @@ static int fail_reduction(const tigris_plan_t *plan, const tigris_op_t *op,
 static void test_channel_and_spatial_groups(void)
 {
     _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[128];
+    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[3u * ARENA_BYTES(3u * 5u * sizeof(float))];
     _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t input[2 * TEST_ELEMENTS * sizeof(float)];
     uint8_t expected[2 * TEST_C * sizeof(float)];
     uint8_t actual[2 * TEST_C * sizeof(float)];
@@ -220,7 +220,10 @@ static void test_channel_and_spatial_groups(void)
         TEST_ASSERT_EQ(tiled, 1u, "grouped stage executes tiles");
         TEST_ASSERT(memcmp(actual, expected, output_bytes) == 0, "grouped batches preserve output bits");
         TEST_ASSERT_EQ(run_case(&grouped, kernel, small, 16u, input, actual, &tiled), TIGRIS_EXEC_ERR_MEM, "accumulator needs arena space");
-        TEST_ASSERT_EQ(run_case(&grouped, kernel, small, 63u, input, actual, &tiled), TIGRIS_EXEC_ERR_MEM, "packed buffers need arena space");
+        /* Three channels: five input elements each, an int32 or float accumulator, an output element. */
+        uint32_t packed = ARENA_BYTES(3u * 5u * element) + ARENA_BYTES(3u * sizeof(int32_t)) + ARENA_BYTES(3u * element);
+        TEST_ASSERT_EQ(run_case(&grouped, kernel, small, packed, input, actual, &tiled), TIGRIS_EXEC_OK, "packed buffers fit exactly");
+        TEST_ASSERT_EQ(run_case(&grouped, kernel, small, packed - 1u, input, actual, &tiled), TIGRIS_EXEC_ERR_MEM, "packed buffers need arena space");
         TEST_ASSERT_EQ(run_case(&grouped, fail_reduction, small, sizeof(small), input, actual, &tiled), TIGRIS_EXEC_ERR_KERNEL, "group kernel failure propagates");
     }
 }

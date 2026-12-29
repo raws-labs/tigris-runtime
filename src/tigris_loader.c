@@ -745,8 +745,8 @@ static tigris_error_t validate_contract_lstm(const tigris_plan_t *plan,
     const int32_t *ys = tigris_tensor_shape(plan, y);
     const int32_t batch = time_major ? xs[1] : xs[0];
     const int32_t units = ys[2];
-    const uint32_t kind = stateful ? plan->tensors[ins[1]].flags & TIGRIS_TENSOR_STATE : 0u;
-    if (xs[0] != ys[0] || xs[1] != ys[1] || (quantized && kind == 0u))
+    const int kind = stateful ? plan->tensors[ins[1]].flags & TIGRIS_TENSOR_STATE : 0;
+    if (xs[0] != ys[0] || xs[1] != ys[1] || (quantized && kind == 0))
         return TIGRIS_ERR_BAD_OPERATOR;
     for (uint8_t i = 1u; i < 3u; i++) {
         const tigris_tensor_t *kept = &plan->tensors[outs[i]];

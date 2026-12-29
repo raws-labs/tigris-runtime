@@ -178,13 +178,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Mutation-test the coverage checker
         run: python3 scripts/check_coverage.py --self-test
+      # Boards align tensors to 16 or 4 bytes, the host to 32: this build runs the tests at 16.
       - name: Build with pinned GCC coverage instrumentation
         run: >-
           cmake -S . -B build-coverage
           -DCMAKE_BUILD_TYPE=Debug
           -DTIGRIS_TRACE=ON
           -DCMAKE_C_COMPILER=gcc-13
-          -DCMAKE_C_FLAGS="-O0 -g --coverage"
+          -DCMAKE_C_FLAGS="-O0 -g --coverage -DTIGRIS_TENSOR_ALIGN=16"
           -DCMAKE_EXE_LINKER_FLAGS="--coverage"
       - run: cmake --build build-coverage --parallel
       - run: ctest --test-dir build-coverage --output-on-failure

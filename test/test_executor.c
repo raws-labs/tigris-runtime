@@ -3116,7 +3116,8 @@ static void test_exec_compaction_preserves_data(void)
                    "an output already in slow memory is not spilled again");
     TEST_ASSERT_EQ(stats.slow_overflow_count, 1u, "output takes the slow fallback");
     TEST_ASSERT_EQ(mem.fast_peak, 64u, "second run resets the fast peak");
-    TEST_ASSERT_EQ(stats.slow_peak, 96u, "one slow output allocation");
+    TEST_ASSERT_EQ(stats.slow_peak, ARENA_BYTES(cp.tensors[0].size_bytes) + ARENA_BYTES(cp.tensors[2].size_bytes),
+                   "one slow output allocation");
     TEST_ASSERT_EQ(stats.spills_bytes, 0u, "no redundant slow-to-slow copy");
     TEST_ASSERT_EQ(((uint8_t *)ptrs[2])[47], 0x6b, "overflow output preserved");
     for (size_t i = 96u; i < sizeof(slow); i++)

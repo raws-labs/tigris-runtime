@@ -51,6 +51,10 @@ static int tests_failed;
     } \
 } while (0)
 
+/* Bytes one allocation takes in an arena. */
+#define ARENA_BYTES(size) \
+    (((uint32_t)(size) + TIGRIS_TENSOR_ALIGN - 1u) / TIGRIS_TENSOR_ALIGN * TIGRIS_TENSOR_ALIGN)
+
 /* Prints the summary line and returns the process exit code. */
 static inline int test_report(void)
 {

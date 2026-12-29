@@ -301,13 +301,16 @@ static void test_row_band_failures_are_reported(void)
     float out[OUT_ELEMS];
     uint16_t tiled = 0;
 
-    /* One row costs an aligned allocation on each of the three tensors, so an
-     * arena below that cannot hold even a single-row band. */
+    /* One row costs an aligned allocation on each of the three tensors: an arena
+     * of that size holds a single-row band, one byte less does not. */
     rows_fixture_t narrow;
     build_fixture(&narrow);
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t tiny[64];
+    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t
+        tiny[ARENA_BYTES(TEST_IN * sizeof(float)) + 2u * ARENA_BYTES(TEST_OUT * sizeof(float))];
+    TEST_ASSERT_EQ(run_case(&narrow, tiny, sizeof(tiny), input, out, &tiled),
+                   TIGRIS_EXEC_OK, "a band of one that fits exactly runs");
     TEST_ASSERT_EQ(
-        run_case(&narrow, tiny, sizeof(tiny), input, out, &tiled),
+        run_case(&narrow, tiny, sizeof(tiny) - 1u, input, out, &tiled),
         TIGRIS_EXEC_ERR_TILE, "a band of one that does not fit is reported");
 
     /* The band assembles its output in slow. 2560 bytes holds the 2048-byte

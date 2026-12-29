@@ -29,7 +29,8 @@ otherwise `develop`. A runtime release can precede its compiler tag; the compile
 release then runs the complete pair checks against the matching runtime tag.
 
 The host-library workflow builds and tests native archives for the listed OS and
-architecture combinations. On a published release it attaches those tested
+architecture combinations; the macOS ones only on a release's pull request and on
+the release. On a published release it attaches those tested
 archives and their SHA-256 files without rebuilding or replacing existing assets.
 `TIGRIS_HOST_PLATFORM` records the distribution platform tag; Linux builds use
 the manylinux build images, and macOS builds set an explicit deployment target.

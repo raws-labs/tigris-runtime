@@ -510,10 +510,8 @@ static TIGRIS_KERNEL_NOINLINE int kern_conv2d_s8(
  * tigris_kernels.c): for each output pixel, gather from the input
  * positions that scattered into it under the forward strided-transpose
  * relation (oh = ih*SH - PT + kh, ow = iw*SW - PL + kw), inverted to solve
- * for ih/iw given oh/ow/kh/kw. A tap is skipped when it does not land on
- * the stride lattice (num_h/num_w not divisible by SH/SW) or when the
- * resulting ih/iw falls outside the input. group == 1 and dilation == 1
- * are the only supported configuration in scope.
+ * for kh/kw given oh/ow/ih/iw. group == 1 and dilation == 1 are the only
+ * supported configuration in scope.
  * Accumulation in int32 with per-channel requantization, matching
  * kern_conv2d_s8.
  */
@@ -548,23 +546,17 @@ static TIGRIS_KERNEL_NOINLINE int kern_conv_transpose_s8(
     /* Weight layout: [OC, KH, KW, IC] (OHWI) */
     for (int n = 0; n < N; n++) {
         for (int oh = 0; oh < OH; oh++) {
+            int ih0, ih1;
+            tap_range(KH - 1 - PT - oh, KH, IH, SH, &ih0, &ih1);
             for (int ow = 0; ow < OW; ow++) {
+                int iw0, iw1;
+                tap_range(KW - 1 - PL - ow, KW, IW, SW, &iw0, &iw1);
                 for (int oc = 0; oc < OC; oc++) {
                     int32_t acc = B ? load_bias_s32(B, (uint32_t)oc) : 0;
-                    for (int kh = 0; kh < KH; kh++) {
-                        int num_h = oh + PT - kh;
-                        if (num_h % SH != 0)
-                            continue;
-                        int ih = num_h / SH;
-                        if (ih < 0 || ih >= IH)
-                            continue;
-                        for (int kw = 0; kw < KW; kw++) {
-                            int num_w = ow + PL - kw;
-                            if (num_w % SW != 0)
-                                continue;
-                            int iw = num_w / SW;
-                            if (iw < 0 || iw >= IW)
-                                continue;
+                    for (int ih = ih0; ih < ih1; ih++) {
+                        int kh = oh + PT - ih * SH;
+                        for (int iw = iw0; iw < iw1; iw++) {
+                            int kw = ow + PL - iw * SW;
                             for (int ic = 0; ic < IC; ic++) {
                                 int32_t x_val = (int32_t)X[((n*IH+ih)*IW+iw)*IC+ic] - input_zp;
                                 int32_t w_val = (int32_t)W[((oc*KH+kh)*KW+kw)*IC+ic];

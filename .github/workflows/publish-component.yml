@@ -10,15 +10,46 @@ name: Publish ESP component
 #
 # Version comes from the tag (github.ref_name), and the job refuses to upload
 # unless the in-tree version sources state the same number.
+#
+# The upload waits for a build of the getting-started example, which compiles
+# this checkout as the component. Pull requests that touch it run the build only.
 
 on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/publish-component.yml"
+      - "CMakeLists.txt"
+      - "idf_component.yml"
+      - "examples/esp32/**"
+      - "include/**"
+      - "src/**"
+
+permissions:
+  contents: read
 
 jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    container: espressif/idf:v5.4
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/esp32/getting-started
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the ESP-IDF example
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py set-target esp32s3
+          idf.py build
+
   upload:
-    if: github.repository == 'raws-labs/tigris-runtime'
+    needs: build
+    if: github.event_name == 'push' && github.repository == 'raws-labs/tigris-runtime'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:

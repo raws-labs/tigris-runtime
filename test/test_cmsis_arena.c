@@ -12,7 +12,7 @@
 /* Vendor stubs. Each one copies the arguments it receives into a record. */
 
 typedef enum {
-    CALL_NONE, CALL_CONV, CALL_DEPTHWISE, CALL_FC, CALL_FC_PER_CHANNEL, CALL_AVGPOOL,
+    CALL_NONE, CALL_CONV, CALL_CONV_GENERAL, CALL_DEPTHWISE, CALL_FC, CALL_FC_PER_CHANNEL, CALL_AVGPOOL,
     CALL_MUL, CALL_MAXIMUM, CALL_MINIMUM
 } vendor_fn_t;
 
@@ -118,6 +118,29 @@ int32_t arm_convolve_wrapper_s8_get_buffer_size(const cmsis_nn_conv_params *para
     query.conv = *params;
     return query_bytes;
 }
+
+#ifdef ARM_MATH_MVEI
+static int32_t general_query_bytes;
+
+int32_t arm_convolve_s8_get_buffer_size(const cmsis_nn_dims *input_dims, const cmsis_nn_dims *filter_dims)
+{
+    (void)input_dims;
+    (void)filter_dims;
+    return general_query_bytes;
+}
+
+arm_cmsis_nn_status arm_convolve_s8(const cmsis_nn_context *ctx, const cmsis_nn_conv_params *params,
+    const cmsis_nn_per_channel_quant_params *quant, const cmsis_nn_dims *input_dims, const int8_t *input,
+    const cmsis_nn_dims *filter_dims, const int8_t *filter, const cmsis_nn_dims *bias_dims, const int32_t *bias,
+    const cmsis_nn_dims *upscale_dims, const cmsis_nn_dims *output_dims, int8_t *output)
+{
+    record_operands(upscale_dims ? CALL_NONE : CALL_CONV_GENERAL, ctx, input_dims, input, filter_dims, filter,
+                    bias_dims, bias, output_dims, output);
+    call.conv = *params;
+    record_channels(quant, output_dims->c);
+    return ARM_CMSIS_NN_SUCCESS;
+}
+#endif
 
 int32_t arm_depthwise_conv_wrapper_s8_get_buffer_size(const cmsis_nn_dw_conv_params *params,
     const cmsis_nn_dims *input_dims, const cmsis_nn_dims *filter_dims, const cmsis_nn_dims *output_dims)
@@ -1102,8 +1125,54 @@ static void test_channel_mul_dispatch(void)
     }
 }
 
+#ifdef ARM_MATH_MVEI
+/* A row convolution [1,1,6,3] -> [1,1,OW,8] with a 1xK kernel. */
+static vendor_fn_t row_conv_call(uint8_t kernel, uint8_t stride, uint8_t left, uint8_t right, int32_t scratch)
+{
+    const int32_t x[4] = {1, 1, 6, 3};
+    const int32_t y[4] = {1, 1, (6 + left + right - kernel) / stride + 1, 8};
+    fixture_t fx;
+    void *ptrs[2];
+    tigris_mem_t mem;
+
+    build_conv(&fx, 1, 8);
+    set_shape(&fx, 0, 4, x);
+    set_shape(&fx, 1, 4, y);
+    fx.op.spatial.kernel_h = 1;
+    fx.op.spatial.kernel_w = kernel;
+    fx.op.spatial.stride_h = 1;
+    fx.op.spatial.stride_w = stride;
+    fx.op.spatial.pad_top = 0;
+    fx.op.spatial.pad_bottom = 0;
+    fx.op.spatial.pad_left = left;
+    fx.op.spatial.pad_right = right;
+    if (prepare(&fx, &mem, ptrs) != 0 || dispatch(&fx, &mem) != 0 ||
+        !scratch_in_workspace(&mem, call.ctx, scratch) || tigris_cmsis_nn_deinit(&mem) != 0)
+        return CALL_NONE;
+    return call.fn;
+}
+
+static void test_mve_row_conv(void)
+{
+    general_query_bytes = 65;
+    TEST_ASSERT(row_conv_call(3, 1, 1, 1, 65) == CALL_CONV, "equal pads keep the 1xN kernel");
+    TEST_ASSERT(row_conv_call(2, 1, 0, 1, 65) == CALL_CONV, "one more column on the right keeps the 1xN kernel");
+    TEST_ASSERT(row_conv_call(3, 1, 2, 0, 65) == CALL_CONV_GENERAL, "causal pads take the general kernel");
+    TEST_ASSERT(row_conv_call(3, 1, 0, 2, 65) == CALL_CONV_GENERAL, "right pads take the general kernel");
+    TEST_ASSERT(row_conv_call(1, 4, 0, 0, 65) == CALL_CONV, "one column left over keeps the 1xN kernel");
+    TEST_ASSERT(row_conv_call(2, 3, 0, 0, 65) == CALL_CONV, "a stride that leaves one column keeps the 1xN kernel");
+    TEST_ASSERT(row_conv_call(1, 3, 0, 0, 65) == CALL_CONV_GENERAL,
+                "a stride that leaves two columns takes the general kernel");
+    general_query_bytes = 0;
+    TEST_ASSERT(row_conv_call(3, 1, 1, 1, 33) == CALL_CONV, "the larger scratch counts");
+}
+#endif
+
 int main(void)
 {
+#ifdef ARM_MATH_MVEI
+    test_mve_row_conv();
+#endif
     test_queries_and_prepare();
     test_scratch_in_slow_memory();
     test_conv_arguments();

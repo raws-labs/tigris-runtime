@@ -909,6 +909,14 @@ static void test_fully_connected_arguments(void)
                 vsum.rows == 5 && vsum.data == (const int8_t *)weight_blob &&
                 vsum.lhs_offset == 5 && vsum.rhs_offset == 0 && vsum.bias == NULL,
                 "kernel sums are computed into the scratch with the input offset");
+    mem.tile.active = 1;
+    mem.tile.row_tiled = 1;
+    mem.tile.in_h = 1;
+    mem.tile.out_h = 1;
+    TEST_ASSERT(dispatch(&fx, &mem) == 0 && call.fn == CALL_FC && call.calls == 1 &&
+                dims_are(call.input, 1, 1, 1, 12) && dims_are(call.filter, 12, 1, 1, 5) &&
+                dims_are(call.output, 1, 1, 1, 5),
+                "a row band runs its own rows against the whole weight");
     TEST_ASSERT(tigris_cmsis_nn_deinit(&mem) == 0, "fully connected releases workspace");
 
     build_fc(&fx, 0, 5);

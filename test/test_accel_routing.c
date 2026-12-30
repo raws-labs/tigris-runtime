@@ -783,13 +783,11 @@ static void test_width_tiled_routing(void)
 }
 
 /* A row band says how many rows the buffer holds in mem->tile, not in the
- * tensor shape. The vendor FullyConnected kernels read the row count from the
- * tensor, so they would read and write the whole matrix through a band-sized
- * allocation. Every backend must route a row band to the reference kernel,
- * which honors it. */
-static void test_row_banded_ops_route_to_reference(void)
+ * tensor shape. The FullyConnected adapters read it there; every other
+ * operator without a band-aware adapter must route to the reference kernel. */
+static void test_row_banded_routes(void)
 {
-    printf("  test_row_banded_ops_route_to_reference...\n");
+    printf("  test_row_banded_routes...\n");
 
     route_fixture_t fx;
     int8_t out[8];
@@ -799,14 +797,14 @@ static void test_row_banded_ops_route_to_reference(void)
     memset(out, 0, sizeof(out));
     handled = 0;
     run_pre_route_row_tiled(&fx, TIGRIS_ACCEL_CMSIS_NN, out, &handled);
-    TEST_ASSERT_EQ(handled, 1,
-                   "a row-banded fully-connected routes CMSIS to s8_ref");
+    TEST_ASSERT_EQ(handled, 0,
+                   "a row-banded fully-connected keeps the CMSIS adapter");
 
     memset(out, 0, sizeof(out));
     handled = 0;
     run_pre_route_row_tiled(&fx, TIGRIS_ACCEL_ESP_NN, out, &handled);
-    TEST_ASSERT_EQ(handled, 1,
-                   "a row-banded fully-connected routes ESP to s8_ref");
+    TEST_ASSERT_EQ(handled, 0,
+                   "a row-banded fully-connected keeps the ESP adapter");
 
     /* Conv is not a row-banding operator, but the guard is on the tile mode
      * rather than the operator, so it routes too rather than relying on the
@@ -814,10 +812,12 @@ static void test_row_banded_ops_route_to_reference(void)
     build_fixture(&fx, TIGRIS_OP_CONV, 0);
     fx.op.spatial.dilation_h = 1;
     fx.op.spatial.dilation_w = 1;
-    memset(out, 0, sizeof(out));
-    handled = 0;
-    run_pre_route_row_tiled(&fx, TIGRIS_ACCEL_CMSIS_NN, out, &handled);
-    TEST_ASSERT_EQ(handled, 1, "a row band routes whatever the operator");
+    for (int b = TIGRIS_ACCEL_ESP_NN; b <= TIGRIS_ACCEL_CMSIS_NN; b++) {
+        memset(out, 0, sizeof(out));
+        handled = 0;
+        run_pre_route_row_tiled(&fx, (tigris_accel_backend_t)b, out, &handled);
+        TEST_ASSERT_EQ(handled, 1, "a row band of another operator routes to s8_ref");
+    }
 }
 
 /* 1.5a: a plain-height tile (tile.active, no roll offset, not width_tiled) with
@@ -1139,7 +1139,7 @@ int main(void)
     test_binary_routes();
     test_rolled_tile_routing();
     test_width_tiled_routing();
-    test_row_banded_ops_route_to_reference();
+    test_row_banded_routes();
     test_every_tile_kind_routes();
     test_esp_asymmetric_pad_workspace_policy();
     test_row_band_matches_unsplit_op();

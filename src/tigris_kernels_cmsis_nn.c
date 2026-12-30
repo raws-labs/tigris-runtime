@@ -261,6 +261,8 @@ static int adapt_fully_connected(
     for (uint8_t i = 0; i < x_tensor->ndim; i++)
         x_numel *= (uint32_t)x_shape[i];
     int IC = (int)(x_numel / (uint32_t)N);
+    if (mem->tile.active && mem->tile.row_tiled)
+        N = (int)mem->tile.out_h;
 
     /* TFLite FC weights are commonly per-channel (one scale per output class).
      * The compiler already emits the per-output-channel multiplier/shift as two

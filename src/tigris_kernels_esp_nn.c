@@ -654,12 +654,11 @@ static int adapt_fully_connected(
         x_numel *= (uint32_t)x_shape[i];
     int N = (y_tensor->ndim >= 2) ? y_shape[0] : 1;
     uint16_t row_len = (uint16_t)(x_numel / (uint32_t)N);
+    if (mem->tile.active && mem->tile.row_tiled)
+        N = (int)mem->tile.out_h;
 
     int32_t in_offset  = in_qp  ? -in_qp->zero_point  : 0;
     int32_t out_offset = out_qp ? out_qp->zero_point : 0;
-
-    /* With TIGRIS_TENSOR_ALIGN >= 8 on Xtensa, FC input is already
-     * 8-byte aligned as required by ESP-NN S3 SIMD (ee.vld.l.64.ip). */
 
     if (out_qp && out_qp->num_channels > 1) {
         const int32_t *mult_arr = tigris_quant_multipliers(plan, out_qp);

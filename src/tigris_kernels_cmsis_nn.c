@@ -109,6 +109,21 @@ static void cmsis_conv_setup(
                                .w = op->spatial.kernel_w, .c = input->c };
 }
 
+/* Scratch of a Conv call. With MVE a row convolution can take either vendor
+ * kernel, depending on the pads of the tile, so it gets the larger one. */
+static int32_t cmsis_conv_scratch(
+    const cmsis_nn_conv_params *params, const cmsis_nn_dims *input,
+    const cmsis_nn_dims *filter, const cmsis_nn_dims *output)
+{
+    int32_t bytes = arm_convolve_wrapper_s8_get_buffer_size(params, input, filter, output);
+#if defined(ARM_MATH_MVEI)
+    int32_t general = arm_convolve_s8_get_buffer_size(input, filter);
+    if (bytes >= 0 && general > bytes)
+        bytes = general;
+#endif
+    return bytes;
+}
+
 /* The same for a Depthwise call; depthwise weights are [KH, KW, OC]. */
 static void cmsis_dw_setup(
     const tigris_op_t *op, const cmsis_nn_dims *input, const cmsis_nn_dims *output,
@@ -163,13 +178,21 @@ static int adapt_conv2d(
      * 1x1 / stride-1 / pad-0 / dilation-1, the 1xN kernel for row convs, and
      * im2col otherwise. The fast/DSP/MVE paths read weights, bias and scratch
      * with wide loads: weights are 16-aligned by the compiler, scratch here. */
-    int32_t buf_size = arm_convolve_wrapper_s8_get_buffer_size(
+    int32_t buf_size = cmsis_conv_scratch(
         &conv_params, &input_dims, &filter_dims, &output_dims);
     uint8_t *scratch = cmsis_scratch(mem, buf_size > 0 ? (uint32_t)buf_size : 0);
     if (!scratch)
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
 
+#if defined(ARM_MATH_MVEI)
+    /* The MVE 1xN kernel takes no left pad but half of the total. */
+    int32_t pads = (output_dims.w - 1) * conv_params.stride.w + filter_dims.w - input_dims.w;
+    if (input_dims.h == 1 && filter_dims.h == 1 && conv_params.dilation.w == 1 &&
+        conv_params.padding.w != pads / 2)
+        return arm_convolve_s8(&ctx, &conv_params, &quant, &input_dims, X, &filter_dims, W,
+                               &bias_dims, B, NULL, &output_dims, Y) == ARM_CMSIS_NN_SUCCESS ? 0 : -1;
+#endif
     arm_cmsis_nn_status status = arm_convolve_wrapper_s8(
         &ctx, &conv_params, &quant,
         &input_dims, X,
@@ -403,7 +426,7 @@ static uint32_t cmsis_op_scratch(const tigris_plan_t *plan, uint16_t index, uint
             cmsis_nn_conv_params cp;
             cmsis_conv_setup(op, &id, &od, op->spatial.pad_top,
                              op->spatial.pad_left, &cp, &fd);
-            s = arm_convolve_wrapper_s8_get_buffer_size(&cp, &id, &fd, &od);
+            s = cmsis_conv_scratch(&cp, &id, &fd, &od);
         } else {
             cmsis_nn_dw_conv_params dp;
             cmsis_dw_setup(op, &id, &od, op->spatial.pad_top,

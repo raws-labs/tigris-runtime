@@ -104,17 +104,16 @@ static int constant_is_dense(
         (uint64_t)tigris_tensor_elements(output) * element;
 }
 
-/* Whether a rank-2 binary operator's constant operand reads alike in every
- * row. A row band hands the constant to the kernel whole and unshifted, so one
- * that varies along the rows meets the wrong rows. At rank 2 the leading band
- * defers to the row band, so such an operator has to leave the row band for
- * the leading band, which offsets the constant. Mirrors
+/* Whether a binary operator's constant operand reads alike in every row. A row
+ * band hands the constant to the kernel whole and unshifted, so one that
+ * varies along the rows or the batch meets the wrong rows. Such an operator
+ * takes the leading band, which offsets the constant. Mirrors
  * _constant_repeats_every_row in the compiler. */
 static int constant_repeats_every_row(
     const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
     const tigris_tensor_t *output)
 {
-    if (!tigris_binary_op(op->op_type) || op->weight_idx == TIGRIS_NO_WEIGHT || output->ndim != 2u)
+    if (!tigris_binary_op(op->op_type) || op->weight_idx == TIGRIS_NO_WEIGHT)
         return 1;
     if (plan->weight_entries == NULL || op->weight_idx >= plan->header->num_weights ||
         op->num_inputs == 0u)
@@ -123,11 +122,15 @@ static int constant_repeats_every_row(
     const uint8_t *attr = tigris_op_attribute_data(
         plan, op_index, TIGRIS_OP_ATTR_CONSTANT_OPERAND, &len);
     if (attr != NULL && len != TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN) {
-        int32_t rows = 0;
-        if (len != TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN + 8u)
+        if (len != TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN + 4u * output->ndim)
             return 0;
-        memcpy(&rows, attr + TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN, sizeof(rows));
-        return rows == 1;
+        for (uint8_t a = 0u; a + 1u < output->ndim; a++) {
+            int32_t extent = 0;
+            memcpy(&extent, attr + TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN + 4u * a, sizeof(extent));
+            if (extent != 1)
+                return 0;
+        }
+        return 1;
     }
     /* The short form is one value, one per column, or one per element, told
      * apart by length; only the last varies along the rows. */

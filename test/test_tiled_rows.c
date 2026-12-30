@@ -538,7 +538,7 @@ typedef struct {
     tigris_tile_plan_t tile_plan;
     tigris_weight_entry_t weight;
     tigris_op_attribute_t attribute;
-    uint8_t attribute_data[12];
+    uint8_t attribute_data[TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN + 12u];
     float blob[CONST_ELEMS];
     uint8_t condition[CONST_ELEMS];
     int32_t shapes[6];
@@ -728,6 +728,74 @@ static void test_a_constant_that_varies_by_row_takes_the_leading_band(void)
     }
 }
 
+/** A batch of matrices follows the same rule: a constant that varies along the
+ * rows or the batch keeps the stage out of the row band. */
+static void test_a_constant_that_varies_in_a_batch_is_not_a_row_band(void)
+{
+    printf("  test_a_constant_that_varies_in_a_batch_is_not_a_row_band...\n");
+    static const struct {
+        int32_t constant[3];
+        int row_band;
+        const char *name;
+    } cases[] = {
+        {{1, 1, CONST_COLS}, 1, "one row of values"},
+        {{2, 1, 1}, 0, "one value per matrix"},
+        {{1, TEST_ROWS / 2, 1}, 0, "one value per row"},
+        {{1, TEST_ROWS / 2, CONST_COLS}, 0, "one matrix for the batch"},
+    };
+    float input[CONST_ELEMS];
+    for (int i = 0; i < CONST_ELEMS; i++)
+        input[i] = (float)((i % 13) - 6) * 0.25f;
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const int32_t *k = cases[c].constant;
+        const_fixture_t fx;
+        build_const_fixture(&fx, TIGRIS_OP_ADD, CONST_PER_ROW);
+        for (int i = 0; i < 2; i++) {
+            fx.tensors[i].shape_off = 0;
+            fx.tensors[i].ndim = 3;
+            fx.tensors[i].flags |= TIGRIS_TENSOR_LINEAR;
+        }
+        fx.shapes[0] = 2;
+        fx.shapes[1] = TEST_ROWS / 2;
+        fx.shapes[2] = CONST_COLS;
+        fx.tile_plan.num_tiles = TEST_ROWS / 2;
+        fx.tile_plan.original_height = TEST_ROWS / 2;
+        for (int i = 0; i < CONST_ELEMS; i++)
+            fx.blob[i] = (float)(i % 11) * 0.5f;
+        fx.weight.size_bytes = (uint32_t)(k[0] * k[1] * k[2]) * (uint32_t)sizeof(float);
+        memcpy(fx.attribute_data + TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN, k, sizeof(cases[c].constant));
+        fx.attribute.data_len = TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN + 12u;
+
+        tigris_stage_band_t band;
+        tigris_band_kind_t kind = tigris_stage_band_kind(&fx.plan, &fx.stage, &band);
+        TEST_ASSERT_EQ(kind, cases[c].row_band ? TIGRIS_BAND_KIND_ROWS : TIGRIS_BAND_KIND_LEADING,
+                       cases[c].name);
+        tigris_tile_plan_v11_t stated;
+        memset(&stated, 0, sizeof(stated));
+        stated.choices.tileable = 1;
+        stated.choices.axis = TIGRIS_TILE_AXIS_HEIGHT_OR_LENGTH;
+        stated.facts.band = TIGRIS_BAND_KIND_ROWS;
+        fx.header.version = TIGRIS_SCHEMA_VERSION_TILE_FACTS;
+        fx.plan.tile_plans_v11 = &stated;
+        TEST_ASSERT_EQ(tigris_stage_band_kind(&fx.plan, &fx.stage, NULL),
+                       cases[c].row_band ? TIGRIS_BAND_KIND_ROWS : TIGRIS_BAND_KIND_NONE, cases[c].name);
+        fx.header.version = TIGRIS_SCHEMA_VERSION_V9;
+        fx.plan.tile_plans_v11 = NULL;
+        fx.tile_plan.num_tiles = (uint16_t)band.rows;
+        fx.tile_plan.original_height = band.rows;
+        float out[CONST_ELEMS];
+        TEST_ASSERT_EQ(run_const_case(&fx, input, NULL, (uint8_t *)out), TIGRIS_EXEC_OK, cases[c].name);
+        int same = 1;
+        for (int i = 0; i < CONST_ELEMS; i++) {
+            int b = i / (CONST_ELEMS / 2), row = i / CONST_COLS % (TEST_ROWS / 2), col = i % CONST_COLS;
+            int at = ((k[0] > 1 ? b : 0) * k[1] + (k[1] > 1 ? row : 0)) * k[2] + (k[2] > 1 ? col : 0);
+            if (out[i] != input[i] + fx.blob[at])
+                same = 0;
+        }
+        TEST_ASSERT(same, cases[c].name);
+    }
+}
+
 int main(void)
 {
     printf("Row-banded matrix tiling tests:\n");
@@ -738,6 +806,7 @@ int main(void)
     test_a_band_writes_over_an_input_that_dies();
     test_a_band_never_writes_over_a_model_input();
     test_a_constant_that_varies_by_row_takes_the_leading_band();
+    test_a_constant_that_varies_in_a_batch_is_not_a_row_band();
 
 #ifdef TIGRIS_TRACE
     TEST_ASSERT_EQ((trace_paths_seen & (1u << TIGRIS_TRACE_PATH_ROWS)) != 0u,

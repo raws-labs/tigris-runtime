@@ -605,6 +605,18 @@ static void test_stage_schedule_guards(void)
     stages[1].ops_count = 4;
     TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan),
                    TIGRIS_ERR_BAD_SECTION, "missing scheduled operation");
+
+    build_staged_plan(buf);
+    stages = (tigris_stage_t *)(buf + STAGED_STAGES_OFF);
+    stages[0].inputs_count = 2;
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan),
+                   TIGRIS_ERR_BAD_SECTION, "a stage input listed twice");
+
+    build_staged_plan(buf);
+    stages = (tigris_stage_t *)(buf + STAGED_STAGES_OFF);
+    stages[0].outputs_count = 2;
+    TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan),
+                   TIGRIS_ERR_BAD_SECTION, "a stage output listed twice");
 }
 
 static uint32_t align4(uint32_t value)
@@ -5180,6 +5192,7 @@ static void test_prelu_loader_contract(void)
 #define GRU_PLAN_SIZE 1208u
 #define GRU_TENSORS_OFF 144u
 #define GRU_OPS_OFF 208u
+#define GRU_STAGES_OFF 248u
 #define GRU_INDEX_OFF 276u
 #define GRU_SHAPES_OFF 296u
 #define GRU_WEIGHTS_OFF 344u
@@ -5200,7 +5213,7 @@ static void build_gru_plan(uint8_t *buf, int time_major)
     h->model_io_off = 5;
     plan_builder_section(&builder, 0u, TIGRIS_SEC_TENSORS, GRU_TENSORS_OFF);
     plan_builder_section(&builder, 1u, TIGRIS_SEC_OPS, GRU_OPS_OFF);
-    plan_builder_section(&builder, 2u, TIGRIS_SEC_STAGES, 248u);
+    plan_builder_section(&builder, 2u, TIGRIS_SEC_STAGES, GRU_STAGES_OFF);
     plan_builder_section(&builder, 3u, TIGRIS_SEC_INDEX_POOL, GRU_INDEX_OFF);
     plan_builder_section(&builder, 4u, TIGRIS_SEC_SHAPE_POOL, GRU_SHAPES_OFF);
     plan_builder_section(&builder, 5u, TIGRIS_SEC_STRINGS, 336u);
@@ -5238,7 +5251,7 @@ static void build_gru_plan(uint8_t *buf, int time_major)
     op->num_outputs = 3;
     op->outputs_off = 1;
     op->weight_idx = op->bias_idx = TIGRIS_NO_WEIGHT;
-    tigris_stage_t *stage = (tigris_stage_t *)(buf + 248);
+    tigris_stage_t *stage = (tigris_stage_t *)(buf + GRU_STAGES_OFF);
     stage->ops_off = 4; stage->ops_count = 1;
     stage->inputs_off = 5; stage->inputs_count = 1;
     stage->outputs_off = 6; stage->outputs_count = 2;
@@ -5365,6 +5378,7 @@ static void test_gru_loader_contract(void)
         tigris_tensor_t *t = (tigris_tensor_t *)(buf + tensors);
         gru->num_outputs = 2u; gru->outputs_off = 2u;
         header->num_model_outputs = 1u; io[6] = 2u; t[1].flags = 0u;
+        ((tigris_stage_t *)(buf + GRU_STAGES_OFF))->outputs_count = 1u;
         TEST_ASSERT_EQ(tigris_plan_load(buf, GRU_PLAN_SIZE, &plan), TIGRIS_OK,
                        "Gru loads without the hidden sequence");
         TEST_ASSERT_EQ(gru_load_resized(buf, 2u, 1u, 6), TIGRIS_ERR_BAD_OPERATOR,

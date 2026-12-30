@@ -3343,6 +3343,20 @@ static tigris_error_t validate_stage_tile_band(
     return TIGRIS_OK;
 }
 
+/* Whether a stage's input or output list names existing tensors, each once. The
+ * executor saves and restores one pointer per entry, so a second entry for the
+ * same tensor would save the pointer the first one replaced. */
+static int distinct_tensors(const tigris_load_state_t *ctx, uint32_t off, uint16_t count)
+{
+    const uint16_t *list = &ctx->candidate.index_pool[off];
+    for (uint16_t j = 0; j < count; j++) {
+        if (list[j] >= ctx->hdr->num_tensors) return 0;
+        for (uint16_t k = 0; k < j; k++)
+            if (list[k] == list[j]) return 0;
+    }
+    return 1;
+}
+
 static tigris_error_t validate_stage(tigris_load_state_t *ctx, uint16_t i)
 {
     const tigris_stage_t *stage = &ctx->candidate.stages[i];
@@ -3415,14 +3429,9 @@ static tigris_error_t validate_stage(tigris_load_state_t *ctx, uint16_t i)
             return TIGRIS_ERR_BAD_OPERATOR;
         ctx->next_scheduled_op++;
     }
-    for (uint16_t j = 0; j < stage->inputs_count; j++) {
-        if (ctx->candidate.index_pool[stage->inputs_off + j] >= ctx->hdr->num_tensors)
-            return TIGRIS_ERR_BAD_SECTION;
-    }
-    for (uint16_t j = 0; j < stage->outputs_count; j++) {
-        if (ctx->candidate.index_pool[stage->outputs_off + j] >= ctx->hdr->num_tensors)
-            return TIGRIS_ERR_BAD_SECTION;
-    }
+    if (!distinct_tensors(ctx, stage->inputs_off, stage->inputs_count) ||
+        !distinct_tensors(ctx, stage->outputs_off, stage->outputs_count))
+        return TIGRIS_ERR_BAD_SECTION;
 
     if (stage->tile_plan_idx != TIGRIS_NO_TILE_PLAN) {
         /* The record of schema 9 and below; later schemas carry the wide one. */

@@ -254,9 +254,8 @@ static int kern_conv2d(
  * For each output pixel, gather from the input positions that scattered
  * into it under the forward strided-transpose relation
  * (oh = ih*SH - PT + kh, ow = iw*SW - PL + kw), inverted to solve for
- * ih/iw given oh/ow/kh/kw. A tap is skipped when it does not land on the
- * stride lattice (num_h/num_w not divisible by SH/SW) or when the
- * resulting ih/iw falls outside the input.
+ * kh/kw given oh/ow/ih/iw. tap_range gives the input rows and columns whose
+ * tap lies inside the kernel.
  */
 static int kern_conv_transpose(
     const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
@@ -284,23 +283,17 @@ static int kern_conv_transpose(
      * and the bias added last, so float results match its reference. */
     for (int n = 0; n < N; n++) {
         for (int oh = 0; oh < OH; oh++) {
+            int ih0, ih1;
+            tap_range(KH - 1 - PT - oh, KH, IH, SH, &ih0, &ih1);
             for (int ow = 0; ow < OW; ow++) {
+                int iw0, iw1;
+                tap_range(KW - 1 - PL - ow, KW, IW, SW, &iw0, &iw1);
                 for (int oc = 0; oc < OC; oc++) {
                     float sum = 0.0f;
-                    for (int kh = KH - 1; kh >= 0; kh--) {
-                        int num_h = oh + PT - kh;
-                        if (num_h % SH != 0)
-                            continue;
-                        int ih = num_h / SH;
-                        if (ih < 0 || ih >= IH)
-                            continue;
-                        for (int kw = KW - 1; kw >= 0; kw--) {
-                            int num_w = ow + PL - kw;
-                            if (num_w % SW != 0)
-                                continue;
-                            int iw = num_w / SW;
-                            if (iw < 0 || iw >= IW)
-                                continue;
+                    for (int ih = ih0; ih < ih1; ih++) {
+                        int kh = oh + PT - ih * SH;
+                        for (int iw = iw0; iw < iw1; iw++) {
+                            int kw = ow + PL - iw * SW;
                             for (int ic = 0; ic < IC; ic++) {
                                 float x_val = X[((n * IH + ih) * IW + iw) * IC + ic];
                                 float w_val = W[((oc * KH + kh) * KW + kw) * IC + ic];

@@ -3638,11 +3638,10 @@ int tigris_accel_try_s8_ref(
     case TIGRIS_ACCEL_TILE_ROW_BAND:
         /* A row band hands the kernel a buffer holding only the band's rows,
          * and says so in mem->tile.out_h rather than in the tensor shape. The
-         * vendor FullyConnected kernels take their row count from the output
-         * tensor, so they would read and write the whole matrix into a
-         * band-sized allocation. The s8 reference kernel honors the band, and
-         * so does tigris_accel_binary_params. */
-        reference = !is_accel_binary(op);
+         * FullyConnected adapters take their row count from there, and so does
+         * tigris_accel_binary_params. Every other adapter would read and write
+         * the whole tensor, so it routes to the s8 reference kernel. */
+        reference = op->op_type != TIGRIS_OP_FULLY_CONN && !is_accel_binary(op);
         break;
     case TIGRIS_ACCEL_TILE_2D:
     case TIGRIS_ACCEL_TILE_ROLLED:

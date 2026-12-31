@@ -1357,6 +1357,7 @@ static TIGRIS_NOINLINE int32_t place_op_over_input(
 
     if (op->num_inputs == 0u || op->num_outputs != 1u || out->ndim != 4u || shape_y[0] != 1 ||
         shape_y[1] <= 1 || tigris_height_upsample_op(op->op_type) ||
+        op->op_type == TIGRIS_OP_CONV_TRANSPOSE ||
         tigris_op_independent_band(plan, op, op_idx, 0) ||
         tigris_stage_stripe_banding(plan, &one, TIGRIS_BAND_HELD_BY_STRIPE) != TIGRIS_OK)
         return 0;

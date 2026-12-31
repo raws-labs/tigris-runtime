@@ -12,8 +12,8 @@
 /* Vendor stubs. Each one copies the arguments it receives into a record. */
 
 typedef enum {
-    CALL_NONE, CALL_CONV, CALL_CONV_GENERAL, CALL_DEPTHWISE, CALL_FC, CALL_FC_PER_CHANNEL, CALL_AVGPOOL,
-    CALL_MUL, CALL_MAXIMUM, CALL_MINIMUM
+    CALL_NONE, CALL_CONV, CALL_CONV_GENERAL, CALL_DEPTHWISE, CALL_DEPTHWISE_GENERAL, CALL_FC, CALL_FC_PER_CHANNEL,
+    CALL_AVGPOOL, CALL_MUL, CALL_MAXIMUM, CALL_MINIMUM
 } vendor_fn_t;
 
 #define RECORDED_CHANNELS 16
@@ -120,13 +120,11 @@ int32_t arm_convolve_wrapper_s8_get_buffer_size(const cmsis_nn_conv_params *para
 }
 
 #ifdef ARM_MATH_MVEI
-static int32_t general_query_bytes;
-
 int32_t arm_convolve_s8_get_buffer_size(const cmsis_nn_dims *input_dims, const cmsis_nn_dims *filter_dims)
 {
     (void)input_dims;
     (void)filter_dims;
-    return general_query_bytes;
+    return 65;
 }
 
 arm_cmsis_nn_status arm_convolve_s8(const cmsis_nn_context *ctx, const cmsis_nn_conv_params *params,
@@ -137,6 +135,18 @@ arm_cmsis_nn_status arm_convolve_s8(const cmsis_nn_context *ctx, const cmsis_nn_
     record_operands(upscale_dims ? CALL_NONE : CALL_CONV_GENERAL, ctx, input_dims, input, filter_dims, filter,
                     bias_dims, bias, output_dims, output);
     call.conv = *params;
+    record_channels(quant, output_dims->c);
+    return ARM_CMSIS_NN_SUCCESS;
+}
+
+arm_cmsis_nn_status arm_depthwise_conv_s8(const cmsis_nn_context *ctx,
+    const cmsis_nn_dw_conv_params *params, const cmsis_nn_per_channel_quant_params *quant,
+    const cmsis_nn_dims *input_dims, const int8_t *input, const cmsis_nn_dims *filter_dims, const int8_t *filter,
+    const cmsis_nn_dims *bias_dims, const int32_t *bias, const cmsis_nn_dims *output_dims, int8_t *output)
+{
+    record_operands(CALL_DEPTHWISE_GENERAL, ctx, input_dims, input, filter_dims, filter, bias_dims, bias,
+                    output_dims, output);
+    call.dw = *params;
     record_channels(quant, output_dims->c);
     return ARM_CMSIS_NN_SUCCESS;
 }
@@ -317,7 +327,7 @@ static int32_t quant_data[TIGRIS_QUANT_PAGE_ELEMS + 64u];
 static _Alignas(16) uint8_t weight_blob[512];
 static _Alignas(TIGRIS_TENSOR_ALIGN) int8_t input_buf[512];
 static _Alignas(TIGRIS_TENSOR_ALIGN) int8_t output_buf[512];
-static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast_arena[1024];
+static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast_arena[2048];
 
 typedef struct {
     tigris_file_header_t header;
@@ -930,8 +940,8 @@ static void test_fully_connected_arguments(void)
     TEST_ASSERT(scratch_in_workspace(&mem, call.ctx, 33), "fully connected scratch is the prepared workspace");
     TEST_ASSERT(vsum.calls == 1 && vsum.buf == (int32_t *)call.ctx.buf && vsum.cols == 12 &&
                 vsum.rows == 5 && vsum.data == (const int8_t *)weight_blob &&
-                vsum.lhs_offset == 5 && vsum.rhs_offset == 0 && vsum.bias == NULL,
-                "kernel sums are computed into the scratch with the input offset");
+                vsum.lhs_offset == 5 && vsum.rhs_offset == 0 && vsum.bias == call.bias_data,
+                "kernel sums are computed into the scratch with the input offset and the bias");
     mem.tile.active = 1;
     mem.tile.row_tiled = 1;
     mem.tile.in_h = 1;
@@ -1126,45 +1136,170 @@ static void test_channel_mul_dispatch(void)
 }
 
 #ifdef ARM_MATH_MVEI
-/* A row convolution [1,1,6,3] -> [1,1,OW,8] with a 1xK kernel. */
-static vendor_fn_t row_conv_call(uint8_t kernel, uint8_t stride, uint8_t left, uint8_t right, int32_t scratch)
+/* A row convolution [1,1,6,C] -> [1,1,OW,8] with a 1xK kernel; C is 1 for a Depthwise. */
+static void build_row(fixture_t *fx, tigris_op_type_t type, uint8_t kernel, uint8_t stride,
+                      uint8_t left, uint8_t right)
 {
-    const int32_t x[4] = {1, 1, 6, 3};
+    const int32_t x[4] = {1, 1, 6, type == TIGRIS_OP_DEPTHWISE ? 1 : 4};
     const int32_t y[4] = {1, 1, (6 + left + right - kernel) / stride + 1, 8};
-    fixture_t fx;
+    build_conv(fx, 1, 8);
+    fx->op.op_type = (uint8_t)type;
+    set_shape(fx, 0, 4, x);
+    set_shape(fx, 1, 4, y);
+    fx->op.spatial.kernel_h = 1;
+    fx->op.spatial.kernel_w = kernel;
+    fx->op.spatial.stride_h = 1;
+    fx->op.spatial.stride_w = stride;
+    fx->op.spatial.pad_top = 0;
+    fx->op.spatial.pad_bottom = 0;
+    fx->op.spatial.pad_left = left;
+    fx->op.spatial.pad_right = right;
+}
+
+/* The vendor function a prepared call runs, CALL_NONE unless its scratch is
+ * `scratch` bytes and the plan asks for no more than that. */
+static vendor_fn_t row_call(fixture_t *fx, int32_t scratch)
+{
     void *ptrs[2];
     tigris_mem_t mem;
-
-    build_conv(&fx, 1, 8);
-    set_shape(&fx, 0, 4, x);
-    set_shape(&fx, 1, 4, y);
-    fx.op.spatial.kernel_h = 1;
-    fx.op.spatial.kernel_w = kernel;
-    fx.op.spatial.stride_h = 1;
-    fx.op.spatial.stride_w = stride;
-    fx.op.spatial.pad_top = 0;
-    fx.op.spatial.pad_bottom = 0;
-    fx.op.spatial.pad_left = left;
-    fx.op.spatial.pad_right = right;
-    if (prepare(&fx, &mem, ptrs) != 0 || dispatch(&fx, &mem) != 0 ||
+    if (tigris_cmsis_nn_scratch_required(&fx->plan) != (((uint32_t)scratch + 15u) & ~15u) ||
+        prepare(fx, &mem, ptrs) != 0 || dispatch(fx, &mem) != 0 ||
         !scratch_in_workspace(&mem, call.ctx, scratch) || tigris_cmsis_nn_deinit(&mem) != 0)
         return CALL_NONE;
     return call.fn;
 }
 
+static vendor_fn_t row_conv_call(uint8_t kernel, uint8_t stride, uint8_t left, uint8_t right, int32_t scratch)
+{
+    fixture_t fx;
+    build_row(&fx, TIGRIS_OP_CONV, kernel, stride, left, right);
+    return row_call(&fx, scratch);
+}
+
+/* The wrapper asks for 33 bytes of scratch, the general kernel for 65. */
 static void test_mve_row_conv(void)
 {
-    general_query_bytes = 65;
-    TEST_ASSERT(row_conv_call(3, 1, 1, 1, 65) == CALL_CONV, "equal pads keep the 1xN kernel");
-    TEST_ASSERT(row_conv_call(2, 1, 0, 1, 65) == CALL_CONV, "one more column on the right keeps the 1xN kernel");
+    fixture_t fx;
+    TEST_ASSERT(row_conv_call(3, 1, 1, 1, 33) == CALL_CONV, "equal pads keep the 1xN kernel");
+    TEST_ASSERT(row_conv_call(2, 1, 0, 1, 33) == CALL_CONV, "one more column on the right keeps the 1xN kernel");
+    TEST_ASSERT(row_conv_call(3, 2, 0, 1, 33) == CALL_CONV, "a stride with a right pad of 1 keeps the 1xN kernel");
     TEST_ASSERT(row_conv_call(3, 1, 2, 0, 65) == CALL_CONV_GENERAL, "causal pads take the general kernel");
     TEST_ASSERT(row_conv_call(3, 1, 0, 2, 65) == CALL_CONV_GENERAL, "right pads take the general kernel");
-    TEST_ASSERT(row_conv_call(1, 4, 0, 0, 65) == CALL_CONV, "one column left over keeps the 1xN kernel");
-    TEST_ASSERT(row_conv_call(2, 3, 0, 0, 65) == CALL_CONV, "a stride that leaves one column keeps the 1xN kernel");
-    TEST_ASSERT(row_conv_call(1, 3, 0, 0, 65) == CALL_CONV_GENERAL,
-                "a stride that leaves two columns takes the general kernel");
-    general_query_bytes = 0;
-    TEST_ASSERT(row_conv_call(3, 1, 1, 1, 33) == CALL_CONV, "the larger scratch counts");
+    TEST_ASSERT(row_conv_call(6, 2, 2, 2, 65) == CALL_CONV_GENERAL,
+                "a stride with a right pad of 2 takes the general kernel");
+    TEST_ASSERT(row_conv_call(2, 3, 0, 0, 65) == CALL_CONV_GENERAL,
+                "a stride that leaves one column takes the general kernel");
+    TEST_ASSERT(row_conv_call(2, 2, 0, 0, 33) == CALL_CONV, "a stride that leaves no column keeps the 1xN kernel");
+    TEST_ASSERT(row_conv_call(1, 1, 0, 0, 33) == CALL_CONV, "a 1x1 convolution keeps the wrapper and its scratch");
+    TEST_ASSERT(row_conv_call(1, 3, 0, 0, 33) == CALL_CONV, "so does one with a stride of 3");
+    TEST_ASSERT(row_conv_call(1, 4, 0, 0, 33) == CALL_CONV, "so does one with a stride of 4");
+
+    const int32_t rows[4] = {1, 2, 6, 8};
+    build_row(&fx, TIGRIS_OP_CONV, 3, 1, 1, 1);
+    fx.op.spatial.pad_top = 1;
+    set_shape(&fx, 1, 4, rows);
+    TEST_ASSERT(row_call(&fx, 65) == CALL_CONV_GENERAL, "more than one output row takes the general kernel");
+    build_row(&fx, TIGRIS_OP_CONV, 3, 1, 1, 1);
+    fx.op.spatial.pad_top = 1;
+    fx.op.spatial.stride_h = 2;
+    TEST_ASSERT(row_call(&fx, 65) == CALL_CONV_GENERAL, "so does one output row above the input");
+}
+
+/* A missing Depthwise bias past the first block of 124 channels is passed as zeros. */
+static void test_mve_depthwise_without_bias(void)
+{
+    for (int32_t channels = 124; channels <= 125; channels++) {
+        const int32_t shape[4] = {1, 1, 1, channels};
+        const uint32_t zeros = channels > 124 ? 512u : 0u;
+        fixture_t fx;
+        void *ptrs[2];
+        tigris_mem_t mem;
+        int nonzero = 0;
+        build_row(&fx, TIGRIS_OP_DEPTHWISE, 1, 1, 0, 0);
+        set_shape(&fx, 0, 4, shape);
+        set_shape(&fx, 1, 4, shape);
+        fx.quant[1].num_channels = 1;
+        fx.op.bias_idx = TIGRIS_NO_WEIGHT;
+        TEST_ASSERT(tigris_cmsis_nn_scratch_required(&fx.plan) ==
+                        (((uint32_t)channels * 8u + 15u) & ~15u) + 48u + zeros,
+                    "the plan reserves the zeros");
+        memset(fast_arena, 0xa5, sizeof(fast_arena));
+        TEST_ASSERT(prepare(&fx, &mem, ptrs) == 0 && dispatch(&fx, &mem) == 0 && call.fn == CALL_DEPTHWISE &&
+                    scratch_in_workspace(&mem, call.ctx, 33), "depthwise without a bias runs on the vendor kernel");
+        TEST_ASSERT((call.bias_data != NULL) == (zeros > 0), "only the second block needs a bias");
+        for (int32_t c = 0; call.bias_data && c < channels; c++)
+            nonzero |= call.bias_data[c] != 0;
+        TEST_ASSERT(!nonzero && (!call.bias_data || (const uint8_t *)(call.bias_data + channels) <=
+                                                        (const uint8_t *)call.ctx.buf),
+                    "every channel has a zero in front of the scratch");
+        TEST_ASSERT(tigris_cmsis_nn_deinit(&mem) == 0, "depthwise without a bias releases workspace");
+    }
+}
+
+/* Tiles that split the width have other pads than the operator. */
+static void test_mve_row_conv_tiles(void)
+{
+    static uint16_t indices[3] = {0, 1, 0};
+    fixture_t fx;
+    tigris_stage_t stage;
+    tigris_tile_plan_t tiles;
+    void *ptrs[2];
+    tigris_mem_t mem;
+
+    build_row(&fx, TIGRIS_OP_CONV, 3, 1, 1, 1);
+    memset(&stage, 0, sizeof(stage));
+    stage.ops_off = 2;
+    stage.ops_count = 1;
+    memset(&tiles, 0, sizeof(tiles));
+    tiles.tileable = 1;
+    tiles.axis = TIGRIS_TILE_AXIS_HW;
+    tiles.tile_height = 1;
+    tiles.tile_width = 3;
+    fx.header.version = TIGRIS_SCHEMA_VERSION_TILE_AXIS;
+    fx.header.num_stages = 1;
+    fx.header.num_tile_plans = 1;
+    fx.plan.stages = &stage;
+    fx.plan.tile_plans = &tiles;
+    fx.plan.index_pool = indices;
+    TEST_ASSERT(tigris_cmsis_nn_scratch_required(&fx.plan) == 80, "width tiles reserve for the general kernel");
+    TEST_ASSERT(prepare(&fx, &mem, ptrs) == 0, "tiled row convolution prepares");
+    mem.tile.active = 1;
+    mem.tile.width_tiled = 1;
+    mem.tile.in_h = 1;
+    mem.tile.out_h = 1;
+    mem.tile.in_w = 4;
+    mem.tile.out_w = 3;
+    mem.tile.pad_left = 1;
+    TEST_ASSERT(dispatch(&fx, &mem) == 0 && call.fn == CALL_CONV_GENERAL &&
+                scratch_in_workspace(&mem, call.ctx, 65), "the left tile takes the general kernel");
+    TEST_ASSERT(tigris_cmsis_nn_deinit(&mem) == 0, "tiled row convolution releases workspace");
+
+    fx.op.spatial.kernel_w = 1;
+    fx.op.spatial.pad_left = 0;
+    fx.op.spatial.pad_right = 0;
+    TEST_ASSERT(tigris_cmsis_nn_scratch_required(&fx.plan) == 48, "a 1x1 convolution in width tiles does not");
+    fx.op.spatial.kernel_w = 3;
+    tiles.axis = TIGRIS_TILE_AXIS_HEIGHT_OR_LENGTH;
+    fx.op.spatial.pad_left = 1;
+    fx.op.spatial.pad_right = 1;
+    TEST_ASSERT(tigris_cmsis_nn_scratch_required(&fx.plan) == 48, "nor does a row convolution in height tiles");
+}
+
+/* With one input channel the vendor runs a Depthwise as a Conv. */
+static void test_mve_row_depthwise(void)
+{
+    fixture_t fx;
+    void *ptrs[2];
+    tigris_mem_t mem;
+
+    build_row(&fx, TIGRIS_OP_DEPTHWISE, 6, 4, 3, 3);
+    TEST_ASSERT(prepare(&fx, &mem, ptrs) == 0 && dispatch(&fx, &mem) == 0 &&
+                call.fn == CALL_DEPTHWISE_GENERAL && tigris_cmsis_nn_deinit(&mem) == 0,
+                "a stride of 4 with a wide right pad takes the general depthwise kernel");
+    build_row(&fx, TIGRIS_OP_DEPTHWISE, 6, 1, 3, 3);
+    TEST_ASSERT(row_call(&fx, 33) == CALL_DEPTHWISE, "a stride the 1xN kernel does not take keeps the wrapper");
+    build_row(&fx, TIGRIS_OP_DEPTHWISE, 2, 4, 0, 0);
+    TEST_ASSERT(row_call(&fx, 33) == CALL_DEPTHWISE, "a stride of 4 without pads keeps the wrapper");
 }
 #endif
 
@@ -1172,6 +1307,9 @@ int main(void)
 {
 #ifdef ARM_MATH_MVEI
     test_mve_row_conv();
+    test_mve_row_conv_tiles();
+    test_mve_row_depthwise();
+    test_mve_depthwise_without_bias();
 #endif
     test_queries_and_prepare();
     test_scratch_in_slow_memory();

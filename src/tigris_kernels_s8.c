@@ -160,9 +160,7 @@ static inline int32_t round_divide_away_from_zero(int32_t value, int32_t divisor
  * Re-encode the mean of `count` input values, given as their sum of codes
  * minus `count` input zero points, at the output quantization: dequantize,
  * divide, requantize with round() so half ties go away from zero, saturate to
- * int8. The average pools, relu, relu6, the max pools, reshape/flatten,
- * resize nearest and concat use it; a carried-through value is the mean of
- * one value.
+ * int8.
  */
 static inline int32_t requantize_mean(
     int32_t centered, int32_t count, float in_scale, float out_scale, int32_t out_zp)
@@ -195,22 +193,20 @@ static inline int32_t average_pool_quantize(
     return clamp_act(q, act_min, act_max);
 }
 
-/** Re-encode a value that a kernel carried through unchanged.
- *
- * Max preserves the value, but not its encoding: when the output tensor
- * declares a different scale or zero point from the input's, the same value
- * is a different int8, computed by requantize_mean as the mean of one value.
- */
-static inline int32_t requantize_passthrough(
-    int32_t q, int32_t in_zp, float in_scale, int32_t out_zp, float out_scale)
+/** A tensor's quantization, scale 1 and zero point 0 where it states none. */
+static inline tigris_quant_param_t quant_or_identity(const tigris_plan_t *plan, uint16_t tensor)
 {
-    if (in_scale == out_scale && in_zp == out_zp)
-        return q;
-    return requantize_mean(q - in_zp, 1, in_scale, out_scale, out_zp);
+    const tigris_quant_param_t *qp = tigris_tensor_quant(plan, &plan->tensors[tensor]);
+    tigris_quant_param_t q;
+    memset(&q, 0, sizeof(q));
+    q.scale = 1.0f;
+    return qp ? *qp : q;
 }
 
 /** The input and output quantization of a value-preserving operator. */
 typedef struct {
+    const tigris_plan_t        *plan;
+    const tigris_quant_param_t *out_qp;
     int32_t in_zp;
     int32_t out_zp;
     float   in_scale;
@@ -226,6 +222,8 @@ static inline passthrough_quant_t passthrough_quant(
     const tigris_quant_param_t *out_qp =
         tigris_tensor_quant(plan, &plan->tensors[out_idx]);
     passthrough_quant_t q;
+    q.plan = plan;
+    q.out_qp = out_qp;
     q.in_zp = in_qp ? in_qp->zero_point : 0;
     q.in_scale = in_qp ? in_qp->scale : 1.0f;
     if (!(q.in_scale > 0.0f))
@@ -245,12 +243,27 @@ static inline passthrough_quant_t passthrough_quant(
     return q;
 }
 
+/** Re-encode a value that a kernel carried through unchanged.
+ *
+ * Max preserves the value, but not its encoding: when the output tensor
+ * declares a different scale or zero point from the input's, the same value
+ * is a different int8. A plan that rounds ties to even computes it as ONNX
+ * does, DequantizeLinear and then QuantizeLinear.
+ */
+static inline int8_t requantize_passthrough(const passthrough_quant_t *q, int32_t code)
+{
+    if (q->same)
+        return (int8_t)code;
+    if (tigris_plan_quantizes_ties_even(q->plan))
+        return tigris_plan_quantize_value(q->plan, (float)(code - q->in_zp) * q->in_scale, q->out_qp);
+    return (int8_t)requantize_mean(code - q->in_zp, 1, q->in_scale, q->out_scale, q->out_zp);
+}
+
 /** requantize_passthrough of every int8 code, indexed by the code as uint8_t. */
 static inline void passthrough_table(int8_t table[256], const passthrough_quant_t *q)
 {
     for (int32_t code = -128; code <= 127; code++)
-        table[(uint8_t)code] = (int8_t)requantize_passthrough(
-            code, q->in_zp, q->in_scale, q->out_zp, q->out_scale);
+        table[(uint8_t)code] = requantize_passthrough(q, code);
 }
 
 /** The requantization parameters of an output tensor, resolved once per
@@ -755,6 +768,53 @@ static TIGRIS_KERNEL_NOINLINE int kern_fully_connected_s8(
     return 0;
 }
 
+/* Y[i] = table[X[i]] over the elements of a pointwise op's tile. */
+static void lut_apply_s8(
+    const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem,
+    const int8_t table[256])
+{
+    const uint16_t input = tigris_op_inputs(plan, op)[0];
+    const int8_t *X = (const int8_t *)tigris_mem_tensor_ptr(mem, input);
+    int8_t       *Y = (int8_t *)tigris_mem_tensor_ptr(mem, tigris_op_outputs(plan, op)[0]);
+    uint32_t n = tigris_tile_numel(plan, input, mem);
+    apply_pointwise_row_offset_s8(plan, input, mem, &X, &Y);
+    for (uint32_t i = 0; i < n; i++)
+        Y[i] = table[(uint8_t)X[i]];
+}
+
+/* The int8 code of a relu input at another output quantization. TFLite scales
+ * by a fixed-point multiplier, which rounds twice where the output scale is
+ * more than twice the input's. */
+static int8_t relu_code_s8(const passthrough_quant_t *q, int32_t code)
+{
+    if (q->plan->header->version < TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE ||
+        tigris_plan_quantizes_ties_even(q->plan))
+        return requantize_passthrough(q, code);
+    /* From 2^22 on every code but zero saturates, and the shift stays in range. */
+    float ratio = q->in_scale / q->out_scale;
+    int32_t multiplier;
+    int shift;
+    compute_quant_mult(ratio < 4194304.0f ? (double)ratio : 4194304.0, &multiplier, &shift);
+    return clamp_s8(multiply_by_quantized_multiplier(code - q->in_zp, multiplier, shift) + q->out_zp);
+}
+
+/* Relu and relu6 between two quantizations: re-encoded, then clamped to the
+ * output codes of the activation's bounds. */
+static void rescaled_relu_s8(
+    const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem,
+    const passthrough_quant_t *q, int8_t high)
+{
+    int8_t low = clamp_s8(q->out_zp);
+    int8_t table[256];
+    for (int32_t code = -128; code <= 127; code++) {
+        int8_t v = relu_code_s8(q, code);
+        if (v < low) v = low;
+        if (v > high) v = high;
+        table[(uint8_t)code] = v;
+    }
+    lut_apply_s8(plan, op, mem, table);
+}
+
 static TIGRIS_KERNEL_NOINLINE int kern_relu_s8(
     const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
 {
@@ -764,24 +824,17 @@ static TIGRIS_KERNEL_NOINLINE int kern_relu_s8(
     const int8_t *X = (const int8_t *)tigris_mem_tensor_ptr(mem, ins[0]);
     int8_t       *Y = (int8_t *)tigris_mem_tensor_ptr(mem, outs[0]);
 
-    /* Quantized relu: max(x, zero_point). The clamp is in the input's domain,
-     * so the result has to be re-encoded when the output declares a different
-     * scale or zero point. */
     passthrough_quant_t q = passthrough_quant(plan, ins[0], outs[0]);
-    int8_t zp = clamp_s8(q.in_zp);
+    int8_t zp = clamp_s8(q.out_zp);
+    if (!q.same) {
+        rescaled_relu_s8(plan, op, mem, &q, 127);
+        return 0;
+    }
 
     uint32_t n = tigris_tile_numel(plan, ins[0], mem);
     apply_pointwise_row_offset_s8(plan, ins[0], mem, &X, &Y);
-    if (q.same) {
-        for (uint32_t i = 0; i < n; i++)
-            Y[i] = X[i] > zp ? X[i] : zp;
-    } else {
-        for (uint32_t i = 0; i < n; i++) {
-            int32_t v = X[i] > zp ? X[i] : zp;
-            Y[i] = (int8_t)requantize_passthrough(
-                v, q.in_zp, q.in_scale, q.out_zp, q.out_scale);
-        }
-    }
+    for (uint32_t i = 0; i < n; i++)
+        Y[i] = X[i] > zp ? X[i] : zp;
     return 0;
 }
 
@@ -804,12 +857,15 @@ static TIGRIS_KERNEL_NOINLINE int kern_relu6_s8(
     out_qp.zero_point = q.out_zp;
     int8_t lo = clamp_s8(q.out_zp);  /* quantized 0 */
     int8_t hi = tigris_plan_quantize_value(plan, 6.0f, &out_qp);  /* quantized 6 */
+    if (!q.same) {
+        rescaled_relu_s8(plan, op, mem, &q, hi);
+        return 0;
+    }
 
     uint32_t n = tigris_tile_numel(plan, ins[0], mem);
     apply_pointwise_row_offset_s8(plan, ins[0], mem, &X, &Y);
     for (uint32_t i = 0; i < n; i++) {
-        int8_t v = q.same ? X[i] : (int8_t)requantize_passthrough(
-            X[i], q.in_zp, q.in_scale, q.out_zp, q.out_scale);
+        int8_t v = X[i];
         if (v < lo) v = lo;
         if (v > hi) v = hi;
         Y[i] = v;
@@ -1233,8 +1289,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_global_max_pool_s8(
                     if (v > best) best = v;
                 }
             }
-            int32_t out_q = requantize_passthrough(
-                best, q.in_zp, q.in_scale, q.out_zp, q.out_scale);
+            int32_t out_q = requantize_passthrough(&q, best);
             Y[n * C + c] = clamp_act(out_q, op->act_min, op->act_max);
         }
     }
@@ -1257,8 +1312,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_reshape_s8(
     passthrough_quant_t q = passthrough_quant(plan, ins[0], outs[0]);
     if (!q.same) {
         for (uint32_t i = 0; i < n; i++)
-            Y[i] = (int8_t)requantize_passthrough(
-                X[i], q.in_zp, q.in_scale, q.out_zp, q.out_scale);
+            Y[i] = requantize_passthrough(&q, X[i]);
     } else if (X != Y) {
         memcpy(Y, X, n);
     }
@@ -1308,8 +1362,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_max_pool_s8(
                     }
                     /* Apply the fused activation clamp, as TFLM/CMSIS MaxPool do
                      * (no-op when act range is the full [-128, 127]). */
-                    int32_t out_q = requantize_passthrough(
-                        max_val, q.in_zp, q.in_scale, q.out_zp, q.out_scale);
+                    int32_t out_q = requantize_passthrough(&q, max_val);
                     Y[((n * OH + oh_g) * OW + ow) * C + c] =
                         clamp_act(out_q, op->act_min, op->act_max);
                 }
@@ -1358,8 +1411,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_concat_s8(
                     dst[c] = codes[(uint8_t)src[c]];
             } else {
                 for (int c = 0; c < Ci; c++)
-                    dst[c] = (int8_t)requantize_passthrough(
-                        src[c], q.in_zp, q.in_scale, q.out_zp, q.out_scale);
+                    dst[c] = requantize_passthrough(&q, src[c]);
             }
         }
         out_c_offset += Ci;
@@ -1376,8 +1428,7 @@ static void requantize_pixel(void *dst, const void *src, int count, const void *
     const int8_t *from = (const int8_t *)src;
     int8_t *to = (int8_t *)dst;
     for (int c = 0; c < count; c++)
-        to[c] = (int8_t)requantize_passthrough(
-            from[c], q->in_zp, q->in_scale, q->out_zp, q->out_scale);
+        to[c] = requantize_passthrough(q, from[c]);
 }
 
 static TIGRIS_KERNEL_NOINLINE int kern_resize_nearest_s8(
@@ -1423,8 +1474,6 @@ static TIGRIS_KERNEL_NOINLINE int kern_resize_linear_s8(
         return -1;
     float in_scale = in_qp->scale;
     float in_zp = (float)in_qp->zero_point;
-    float inv_out = 1.0f / out_qp->scale;
-    int32_t out_zp = out_qp->zero_point;
     int integer = in_qp->scale == out_qp->scale && in_qp->zero_point == out_qp->zero_point;
     if (mem->tile.active) {
         IH = mem->tile.in_h;
@@ -1500,7 +1549,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_resize_linear_s8(
                     float bot = ((float)r1[(size_t)x0 * C + c] - in_zp) * (1.0f - wx) +
                                 ((float)r1[(size_t)x1 * C + c] - in_zp) * wx;
                     float real = (top * (1.0f - wy) + bot * wy) * in_scale;
-                    dst[c] = clamp_s8((int32_t)roundf(real * inv_out) + out_zp);
+                    dst[c] = tigris_plan_quantize_value(plan, real, out_qp);
                 }
             }
         }
@@ -1508,22 +1557,8 @@ static TIGRIS_KERNEL_NOINLINE int kern_resize_linear_s8(
     return 0;
 }
 
-/* Y[i] = table[X[i]] over the elements of a pointwise op's tile. */
-static void lut_apply_s8(
-    const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem,
-    const int8_t table[256])
-{
-    const uint16_t input = tigris_op_inputs(plan, op)[0];
-    const int8_t *X = (const int8_t *)tigris_mem_tensor_ptr(mem, input);
-    int8_t       *Y = (int8_t *)tigris_mem_tensor_ptr(mem, tigris_op_outputs(plan, op)[0]);
-    uint32_t n = tigris_tile_numel(plan, input, mem);
-    apply_pointwise_row_offset_s8(plan, input, mem, &X, &Y);
-    for (uint32_t i = 0; i < n; i++)
-        Y[i] = table[(uint8_t)X[i]];
-}
-
 /* Sigmoid, Erf and Tanh through a 256-entry table indexed by the input code:
- * round(f(real) / out_scale) + out_zp, clamped. A missing quantization reads
+ * f(real), quantized by the plan's rule. A missing quantization reads
  * as scale 1, zero point 0. With `checked`, a missing tensor or an output
  * scale that is not positive is refused; Erf passes `checked`. */
 static TIGRIS_KERNEL_NOINLINE int kern_float_lut_s8(
@@ -1536,20 +1571,17 @@ static TIGRIS_KERNEL_NOINLINE int kern_float_lut_s8(
         return -1;
 
     const tigris_quant_param_t *in_qp = tigris_tensor_quant(plan, &plan->tensors[ins[0]]);
-    const tigris_quant_param_t *out_qp = tigris_tensor_quant(plan, &plan->tensors[outs[0]]);
+    const tigris_quant_param_t out = quant_or_identity(plan, outs[0]);
     float in_scale = in_qp ? in_qp->scale : 1.0f;
     int32_t in_zp = in_qp ? in_qp->zero_point : 0;
-    float out_scale = out_qp ? out_qp->scale : 1.0f;
-    int32_t out_zp = out_qp ? out_qp->zero_point : 0;
-    if (checked && !(out_scale > 0.0f))
+    if (checked && !(out.scale > 0.0f))
         return -1;
 
     /* Index (uint8_t)code: i=0->0, i=127->127, i=128->-128, i=255->-1. */
     int8_t lut[256];
     for (int i = 0; i < 256; i++) {
         float real = in_scale * (float)((int32_t)(int8_t)i - in_zp);
-        int32_t q = (int32_t)roundf(f(real) / out_scale) + out_zp;
-        lut[i] = clamp_s8(q);
+        lut[i] = tigris_plan_quantize_value(plan, f(real), &out);
     }
     lut_apply_s8(plan, op, mem, lut);
     return 0;
@@ -1589,13 +1621,10 @@ static TIGRIS_KERNEL_NOINLINE int kern_layer_norm_s8(
     uint32_t rows = n / (uint32_t)width;
 
     const tigris_quant_param_t *in_qp = tigris_tensor_quant(plan, in);
-    const tigris_quant_param_t *out_qp =
-        tigris_tensor_quant(plan, &plan->tensors[outs[0]]);
+    const tigris_quant_param_t out = quant_or_identity(plan, outs[0]);
     float in_scale = in_qp ? in_qp->scale : 1.0f;
     int32_t in_zp = in_qp ? in_qp->zero_point : 0;
-    float out_scale = out_qp ? out_qp->scale : 1.0f;
-    int32_t out_zp = out_qp ? out_qp->zero_point : 0;
-    if (!(out_scale > 0.0f))
+    if (!(out.scale > 0.0f))
         return -1;
 
     const float *scale = (const float *)tigris_op_weight(plan, op);
@@ -1624,8 +1653,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_layer_norm_s8(
             float real = in_scale * (float)((int32_t)row[c] - in_zp);
             float norm = (real - mean) * inv * scale[c] +
                          (bias ? bias[c] : 0.0f);
-            int32_t q = (int32_t)roundf(norm / out_scale) + out_zp;
-            out_row[c] = clamp_s8(q);
+            out_row[c] = tigris_plan_quantize_value(plan, norm, &out);
         }
     }
     return 0;
@@ -1789,6 +1817,16 @@ static TIGRIS_KERNEL_NOINLINE int kern_leaky_relu_s8(
     float alpha = 0.01f;
     if (tigris_float_attribute(plan, op_index, TIGRIS_OP_ATTR_ALPHA, &alpha) < 0 ||
         !isfinite(alpha)) return -1;
+    if (tigris_plan_quantizes_ties_even(plan)) {
+        int8_t table[256];
+        for (int32_t code = -128; code <= 127; code++) {
+            float real = (float)(code - view.input_quant->zero_point) * view.input_quant->scale;
+            table[(uint8_t)code] = tigris_plan_quantize_value(
+                plan, real < 0.0f ? alpha * real : real, view.output_quant);
+        }
+        for (uint32_t i = 0; i < view.count; i++) view.output[i] = table[(uint8_t)view.input[i]];
+        return 0;
+    }
     int32_t multipliers[2];
     int shifts[2];
     float identity_scale = view.input_quant->scale / view.output_quant->scale;
@@ -1840,6 +1878,18 @@ static TIGRIS_KERNEL_NOINLINE int kern_prelu_s8(
     return 0;
 }
 
+/* The code of an Elu or Gelu value. TFLite's kernels multiply by the reciprocal
+ * of the output scale. The clamp stays in float so tiny output scales cannot
+ * overflow int32. */
+static int8_t activation_code_s8(
+    const tigris_plan_t *plan, float value, const tigris_quant_param_t *oq)
+{
+    if (tigris_plan_quantizes_ties_even(plan))
+        return tigris_plan_quantize_value(plan, value, oq);
+    float code = roundf(value * (1.0f / oq->scale)) + (float)oq->zero_point;
+    return code > 127.0f ? 127 : code < -128.0f ? -128 : (int8_t)code;
+}
+
 static TIGRIS_KERNEL_NOINLINE int kern_elu_s8(
     const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
 {
@@ -1850,11 +1900,9 @@ static TIGRIS_KERNEL_NOINLINE int kern_elu_s8(
     for (int32_t value = -128; value <= 127; value++) {
         float real = view.input_quant->scale * (float)(value - view.input_quant->zero_point);
         float transformed = real < 0.0f ? tigris_fixed_exp(real) - 1.0f : real;
-        float rescaled = roundf(transformed * inverse_scale);
-        float quantized = rescaled + (float)view.output_quant->zero_point;
-        if (!isfinite(quantized) || (double)quantized < (double)INT32_MIN ||
-            (double)quantized > (double)INT32_MAX) return -1;
-        table[(uint8_t)(int8_t)value] = clamp_s8((int32_t)quantized);
+        double level = (double)(transformed * inverse_scale) + (double)view.output_quant->zero_point;
+        if (!isfinite(level) || level < (double)INT32_MIN || level > (double)INT32_MAX) return -1;
+        table[(uint8_t)(int8_t)value] = activation_code_s8(plan, transformed, view.output_quant);
     }
     for (uint32_t i = 0; i < view.count; i++) view.output[i] = table[(uint8_t)view.input[i]];
     return 0;
@@ -2023,7 +2071,8 @@ static inline int32_t int16_multiplier(int32_t multiplier)
 }
 
 /* An int8 Quantize from int8: TFLite's Requantize, the input minus its zero
- * point scaled by in_scale / out_scale, the multiplier formed in double. */
+ * point scaled by in_scale / out_scale, the multiplier formed in double. A
+ * plan that rounds ties to even re-encodes as ONNX does. */
 static TIGRIS_KERNEL_NOINLINE int kern_requantize_s8(
     const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
 {
@@ -2035,6 +2084,13 @@ static TIGRIS_KERNEL_NOINLINE int kern_requantize_s8(
     int8_t *Y = (int8_t *)tigris_mem_tensor_ptr(mem, y_index);
     if (in_qp == NULL || out_qp == NULL || X == NULL || Y == NULL)
         return -1;
+    if (tigris_plan_quantizes_ties_even(plan)) {
+        passthrough_quant_t q = passthrough_quant(plan, x_index, y_index);
+        int8_t table[256];
+        passthrough_table(table, &q);
+        lut_apply_s8(plan, op, mem, table);
+        return 0;
+    }
     int32_t multiplier;
     int shift;
     compute_saturated_quant_mult((double)in_qp->scale / (double)out_qp->scale, &multiplier, &shift);
@@ -2075,6 +2131,13 @@ static TIGRIS_KERNEL_NOINLINE int8_t hardswish_entry(int code, const hardswish_p
     return clamp_s8(value + p->out_zp);
 }
 
+/* x * HardSigmoid(x) with ONNX's alpha of 1/6 and beta of 1/2. */
+static float hardswish_value(float x)
+{
+    float gate = x * (1.0f / 6.0f) + 0.5f;
+    return x * (gate < 0.0f ? 0.0f : gate > 1.0f ? 1.0f : gate);
+}
+
 /* HardSwish via a 256-entry LUT, each entry as TFLite's int8 HARD_SWISH
  * computes it: 16-bit fixed point on an input scale 128 times finer, a
  * "relu-ish" factor x/3 saturated to [-1, 1] and mapped to [0, 1], and its
@@ -2113,8 +2176,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_hardswish_s8(
     return 0;
 }
 
-/* GELU via a 256-entry LUT: exact (erf) or tanh approximation by attribute.
- * The clamp stays in float so tiny output scales cannot overflow int32. */
+/* GELU via a 256-entry LUT: exact (erf) or tanh approximation by attribute. */
 static TIGRIS_KERNEL_NOINLINE int kern_gelu_s8(
     const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
     tigris_mem_t *mem)
@@ -2128,11 +2190,10 @@ static TIGRIS_KERNEL_NOINLINE int kern_gelu_s8(
         plan, op_index, TIGRIS_OP_ATTR_GELU_APPROXIMATE, &len);
     if (mode == NULL || len != 1u || iq == NULL || oq == NULL) return -1;
     int8_t lut[256];
-    float inverse_scale = 1.0f / oq->scale;
     for (int32_t i = -128; i <= 127; i++) {
         float x = iq->scale * (float)(i - iq->zero_point);
-        float code = roundf(tigris_gelu(x, mode[0], tigris_fixed_tanh, tigris_fixed_erfc) * inverse_scale) + (float)oq->zero_point;
-        lut[(uint8_t)(int8_t)i] = code > 127.0f ? 127 : code < -128.0f ? -128 : (int8_t)code;
+        lut[(uint8_t)(int8_t)i] = activation_code_s8(
+            plan, tigris_gelu(x, mode[0], tigris_fixed_tanh, tigris_fixed_erfc), oq);
     }
     lut_apply_s8(plan, op, mem, lut);
     return 0;
@@ -2436,12 +2497,10 @@ static TIGRIS_KERNEL_NOINLINE int kern_softmax_s8(
     apply_pointwise_row_offset_s8(plan, ins[0], mem, &X, &Y);
 
     const tigris_quant_param_t *in_qp = tigris_tensor_quant(plan, x_tensor);
-    const tigris_quant_param_t *out_qp = tigris_tensor_quant(plan, y_tensor);
+    const tigris_quant_param_t out = quant_or_identity(plan, outs[0]);
     const float in_scale = in_qp ? in_qp->scale : 1.0f;
     const int32_t in_zp = in_qp ? in_qp->zero_point : 0;
-    const float out_scale = out_qp ? out_qp->scale : 1.0f;
-    const int32_t out_zp = out_qp ? out_qp->zero_point : 0;
-    if (in_scale <= 0.0f || out_scale <= 0.0f)
+    if (in_scale <= 0.0f || out.scale <= 0.0f)
         return -1;
 
     /* TFLite's int8 Softmax output quantization selects its fixed-point
@@ -2449,7 +2508,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_softmax_s8(
      * computed in float. */
     softmax_params_t fixed;
     const int fixed_valid = softmax_params(in_scale, &fixed);
-    const int use_fixed = fixed_valid && out_scale == 1.0f / 256.0f && out_zp == -128;
+    const int use_fixed = fixed_valid && out.scale == 1.0f / 256.0f && out.zero_point == -128;
 
     for (uint32_t row = 0; row < (uint32_t)count / classes; row++) {
         const int8_t *x = X + (size_t)row * classes;
@@ -2470,7 +2529,7 @@ static TIGRIS_KERNEL_NOINLINE int kern_softmax_s8(
 
         for (uint32_t c = 0; c < classes; c++) {
             float probability = tigris_fixed_exp(in_scale * (float)((int32_t)x[c] - max_q)) / sum;
-            y[c] = clamp_s8((int32_t)roundf(probability / out_scale) + out_zp);
+            y[c] = tigris_plan_quantize_value(plan, probability, &out);
         }
     }
     (void)in_zp; /* Translation invariance cancels the input zero point. */
@@ -3019,10 +3078,16 @@ int tigris_dispatch_kernel_s8(
     case TIGRIS_OP_ERF: return kern_float_lut_s8(plan, op, mem, tigris_fixed_erf, 1);
 #endif
 #if TIGRIS_KERNEL_S8_HARDSWISH
-    case TIGRIS_OP_HARDSWISH: return kern_hardswish_s8(plan, op, mem);
+    case TIGRIS_OP_HARDSWISH:
+        return tigris_plan_quantizes_ties_even(plan)
+            ? kern_float_lut_s8(plan, op, mem, hardswish_value, 1)
+            : kern_hardswish_s8(plan, op, mem);
 #endif
 #if TIGRIS_KERNEL_S8_ABS
-    case TIGRIS_OP_ABS: return kern_elementwise_unary_s8(plan, op, mem);
+    case TIGRIS_OP_ABS:
+        return tigris_plan_quantizes_ties_even(plan)
+            ? kern_float_lut_s8(plan, op, mem, fabsf, 1)
+            : kern_elementwise_unary_s8(plan, op, mem);
 #endif
 #if TIGRIS_KERNEL_S8_RSQRT
     case TIGRIS_OP_RSQRT: return kern_elementwise_unary_s8(plan, op, mem);

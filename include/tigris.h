@@ -208,9 +208,10 @@ static inline uint32_t tigris_dtype_size(uint8_t dtype)
 #define TIGRIS_FLAG_XIP       0x00000001u  /* weights are execute-in-place from flash */
 /* Schema 12 and later: float32 quantizes to int8 with ties to even, as ONNX
  * QuantizeLinear does. Clear, or in an earlier plan, ties go away from zero,
- * as TFLite's QUANTIZE does. Both divide by the scale in float32. Rescaling
- * int8 to int8, and rounding a float32 intermediate inside a kernel, do not
- * follow it. */
+ * as TFLite's QUANTIZE does. Both divide by the scale in float32. An int8
+ * kernel that computes in float32, or moves values to another scale, rounds
+ * its result the same way. Convolution, matrix, two-operand and average
+ * kernels rescale with TFLite's fixed-point arithmetic under either rule. */
 #define TIGRIS_FLAG_QUANTIZE_TIES_EVEN 0x00000002u
 /* Schema 12 and later: float32 quantizes to int8 by multiplying with the
  * float32 reciprocal of the scale, as PyTorch's quantize_per_tensor and

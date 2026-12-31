@@ -6,7 +6,7 @@ find_package(tigris_runtime 0.17 REQUIRED CONFIG)
 
 add_executable(tigris_runtime_package_consumer main.c)
 set_target_properties(tigris_runtime_package_consumer PROPERTIES
-    C_STANDARD 11
+    C_STANDARD 99
     C_STANDARD_REQUIRED ON
     C_EXTENSIONS OFF
 )

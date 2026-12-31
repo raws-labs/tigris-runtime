@@ -24,7 +24,7 @@ extern "C" {
  * *relative to the file base*, whatever TIGRIS_TENSOR_ALIGN is, so an
  * unaligned buf makes the weight pointers unaligned and the opt kernels fault
  * (LDRD/SIMD). bin2c emits the embedded blob aligned(16); mmap/flash bases
- * satisfy this; a malloc'd host buffer should use aligned_alloc(16, ...). The
+ * satisfy this; a heap buffer on a host needs that alignment too. The
  * reference (s8/f32) kernels do not require this; only the opt backends do.
  *
  * Structural bounds, cross-references, tensor metadata and the built-in

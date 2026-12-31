@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-FLAGS=(-std=c11 -O1 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off
+FLAGS=(-std=c99 -O1 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off
        -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude)
 mkdir -p build-fuzz/artifacts
 objects=()

@@ -41,9 +41,9 @@ typedef struct {
 typedef struct {
     tigris_mem_t mem;
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN)
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN)
         uint8_t fast_storage[TEST_FAST_STORAGE_SIZE + TIGRIS_TENSOR_ALIGN];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[TEST_SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[TEST_SLOW_SIZE];
     uint32_t baseline_used;
     uint32_t baseline_reserved;
     uint32_t baseline_capacity;

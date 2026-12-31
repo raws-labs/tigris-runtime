@@ -122,6 +122,22 @@ static void esp_dw_setup(const tigris_op_t *op, const data_dims_t *input,
                              .channels = output->channels, .extra = 0 };
 }
 
+#ifndef __XTENSA__
+/* size bytes on a 16-byte boundary, or NULL. The byte before them holds their
+ * distance from the start of the allocation. */
+static void *esp_nn_workspace_alloc(size_t size)
+{
+    void *base = size <= SIZE_MAX - 16u ? malloc(size + 16u) : NULL;
+    uint8_t *ptr = NULL;
+    if (base != NULL) {
+        const uint8_t distance = (uint8_t)(16u - ((uintptr_t)base & 15u));
+        ptr = (uint8_t *)base + distance;
+        ptr[-1] = distance;
+    }
+    return ptr;
+}
+#endif
+
 static void esp_nn_workspace_free(void *ptr)
 {
 #ifdef __XTENSA__
@@ -129,7 +145,10 @@ static void esp_nn_workspace_free(void *ptr)
 #else
     /* MISRA 21.3 deviation: host builds release the workspace that init
      * allocated with the C library; inference itself never allocates. */
-    free(ptr);
+    if (ptr != NULL) {
+        uint8_t *start = (uint8_t *)ptr;
+        free(start - start[-1]);
+    }
 #endif
 }
 
@@ -333,7 +352,7 @@ int tigris_esp_nn_prepare(
     #define ESP_NN_ALLOC(sz) \
         heap_caps_aligned_alloc(16, (sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #else
-    #define ESP_NN_ALLOC(sz) aligned_alloc(16, (sz))
+    #define ESP_NN_ALLOC(sz) esp_nn_workspace_alloc(sz)
 #endif
 
     if (pad_aligned > 0) {

@@ -121,7 +121,7 @@ static tigris_exec_error_t run_case_full(
     tigris_kernel_fn kernel, void *user_ctx,
     const float *input, float *output, uint16_t *tiled)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 0, 0, 0)];
     return run_fixture(&fx->plan, kernel, user_ctx, fast, fast_size, slow, slow_size,
                        workspace, sizeof(workspace), input, output, tiled);
@@ -160,10 +160,10 @@ static void test_rows_are_band_invariant(void)
     uint16_t whole_tiled = 0;
     uint16_t banded_tiled = 0;
 
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
     /* A row costs 8 input floats and two lots of 4 output floats, so 512
      * bytes leaves room for a band far short of all 64 rows. */
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
 
     TEST_ASSERT_EQ(
         run_case(&whole, big, sizeof(big), input, whole_out, &whole_tiled),
@@ -216,7 +216,7 @@ static void test_mismatched_rows_are_not_banded(void)
      * considered and genuinely declined: the stage falls back to running
      * whole, which then does not fit. Not tiling is the assertion; the memory
      * error is how a declined band surfaces. */
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
     TEST_ASSERT_EQ(run_case(&fx, small, sizeof(small), input, out, &tiled),
                    TIGRIS_EXEC_ERR_MEM, "mismatched rows are not banded");
 
@@ -280,7 +280,7 @@ static void test_a_rank3_matrix_product_output_is_not_banded(void)
      * not fit: the memory error is how the refusal surfaces. Admitting it
      * instead returns success with a matrix product computed against the row
      * count as its channel count. */
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
     TEST_ASSERT_EQ(run_case(&fx, small, sizeof(small), input, out, &tiled),
                    TIGRIS_EXEC_ERR_MEM,
                    "a rank-3 matrix product output is not banded");
@@ -305,7 +305,7 @@ static void test_row_band_failures_are_reported(void)
      * of that size holds a single-row band, one byte less does not. */
     rows_fixture_t narrow;
     build_fixture(&narrow);
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t
         tiny[ARENA_BYTES(TEST_IN * sizeof(float)) + 2u * ARENA_BYTES(TEST_OUT * sizeof(float))];
     TEST_ASSERT_EQ(run_case(&narrow, tiny, sizeof(tiny), input, out, &tiled),
                    TIGRIS_EXEC_OK, "a band of one that fits exactly runs");
@@ -318,7 +318,7 @@ static void test_row_band_failures_are_reported(void)
      * allocation inside the band path rather than before it. */
     rows_fixture_t shallow;
     build_fixture(&shallow);
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[512];
     TEST_ASSERT_EQ(
         run_case_slow(&shallow, small, sizeof(small), 2560u, input, out,
                       &tiled),
@@ -417,8 +417,8 @@ static void build_alias_fixture(alias_fixture_t *fx)
 static tigris_exec_error_t run_alias_case(
     alias_fixture_t *fx, uint32_t slow_size, const float *input, float *output)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t fast[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 0, 0, 0)];
     tigris_mem_t mem;
     void *ptrs[3];
@@ -642,8 +642,8 @@ static void build_const_fixture(const_fixture_t *fx, uint8_t op_type, const_form
 static tigris_exec_error_t run_const_case(const_fixture_t *fx, const float *input, const float *second,
                                           uint8_t *output)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t fast[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 2, 1, 0, 0, 0)];
     tigris_exec_stats_t stats;
     tigris_mem_t mem;

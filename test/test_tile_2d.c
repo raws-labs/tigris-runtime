@@ -162,8 +162,8 @@ static void test_trace_rectangle_offsets(void)
     int32_t shape[4];
     tigris_plan_t plan;
     t2d_build_plan(&tensor, shape, &plan);
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[192];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[192];
     void *ptrs[1];
     tigris_mem_t mem;
     rectangle_trace_t trace = {0};
@@ -1155,7 +1155,7 @@ static void test_exec_2d_tiled_matches_whole_s8(void)
     tigris_stage_t stages[1];
     tigris_tile_plan_t tile_plans[1];
     tigris_weight_entry_t weights[2];
-    _Alignas(int32_t) uint8_t weight_blob[sizeof(te_weight_s8) + sizeof(int32_t)];
+    TEST_ALIGNED(__alignof__(int32_t)) uint8_t weight_blob[sizeof(te_weight_s8) + sizeof(int32_t)];
     tigris_quant_param_t qp[2];
     int32_t qd[2];
     uint16_t model_io[2];

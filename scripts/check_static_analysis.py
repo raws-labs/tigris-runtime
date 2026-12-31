@@ -163,7 +163,7 @@ def run_cppcheck(cppcheck: Path, root: Path, output: Path, mode: str,
                  sources: tuple[str, ...], extra: tuple[str, ...]) -> None:
     common = [
         str(cppcheck),
-        "--std=c11",
+        "--std=c99",
         "--platform=unix64",
         "--max-configs=1",
         "--xml",

@@ -102,7 +102,7 @@ static tigris_exec_error_t run_case(
     uint8_t *fast, uint32_t fast_size,
     const void *input, void *output, uint16_t *tiled)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(2, 1, 1, 0, 0, 0)];
     return run_fixture(&fx->plan, kernel, NULL, fast, fast_size, slow, sizeof(slow),
                        workspace, sizeof(workspace), input, output, tiled);
@@ -125,8 +125,8 @@ static void test_reduction_is_band_invariant(void)
 {
     printf("  test_reduction_is_band_invariant...\n");
 
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
 
     for (size_t c = 0; c < sizeof(k_reduce_cases) / sizeof(k_reduce_cases[0]); c++) {
         const reduce_case_t *rc = &k_reduce_cases[c];
@@ -183,9 +183,9 @@ static int fail_reduction(const tigris_plan_t *plan, const tigris_op_t *op,
 
 static void test_channel_and_spatial_groups(void)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[3u * ARENA_BYTES(3u * 5u * sizeof(float))];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t input[2 * TEST_ELEMENTS * sizeof(float)];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[3u * ARENA_BYTES(3u * 5u * sizeof(float))];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t input[2 * TEST_ELEMENTS * sizeof(float)];
     uint8_t expected[2 * TEST_C * sizeof(float)];
     uint8_t actual[2 * TEST_C * sizeof(float)];
     for (uint32_t element = 1u; element <= 4u; element += 3u) {

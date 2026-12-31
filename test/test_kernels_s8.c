@@ -44,7 +44,7 @@ static int32_t test_shapes[MAX_SHAPES];
 static uint16_t test_indices[MAX_INDICES];
 static char test_strings[MAX_STRINGS];
 static tigris_weight_entry_t test_weight_entries[MAX_WEIGHTS];
-static _Alignas(int32_t) uint8_t test_weight_blob[MAX_WEIGHT_BLOB];
+static TEST_ALIGNED(__alignof__(int32_t)) uint8_t test_weight_blob[MAX_WEIGHT_BLOB];
 static tigris_quant_param_t test_qp[MAX_QP];
 static int32_t test_qd[MAX_QD];
 
@@ -511,7 +511,7 @@ static void test_fc_s8(void)
     test_ops[0].bias_idx = b_idx;
 
     TEST_ASSERT(((uintptr_t)tigris_op_bias(&plan, &test_ops[0]) %
-                 _Alignof(int32_t)) != 0,
+                 __alignof__(int32_t)) != 0,
                 "FC bias fixture is deliberately unaligned");
 
     void *ptrs[MAX_TENSORS]; uint8_t fast[256], slow[16]; tigris_mem_t mem;

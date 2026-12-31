@@ -45,11 +45,14 @@ if(COMMAND idf_component_register)
 endif()
 
 project(tigris_runtime VERSION 0.17.0 LANGUAGES C)
-set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 # Float results must not depend on whether the target fuses multiply-adds.
 # MSVC's default /fp:precise does not contract.
 if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    # cl has no C99 mode; /std:c11 is its lowest conforming one.
+    set(CMAKE_C_STANDARD 11)
     add_compile_options(/W4 /WX)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic -Werror -Wvla -ffp-contract=off)
@@ -146,14 +149,8 @@ endif()
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     enable_testing()
 
-    # Canonical integration example. Keep its application code valid C99
-    # even though the library's top-level developer build uses C11.
+    # Canonical integration example.
     add_executable(tigris_posix_example examples/posix/main.c)
-    set_target_properties(tigris_posix_example PROPERTIES
-        C_STANDARD 99
-        C_STANDARD_REQUIRED ON
-        C_EXTENSIONS OFF
-    )
     target_link_libraries(tigris_posix_example tigris_runtime)
 
     add_executable(test_loader test/test_loader.c)
@@ -572,7 +569,7 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     # An SVE target auto-detects a 64-byte TIGRIS_TENSOR_ALIGN, which stops the
     # build; an explicit TIGRIS_TENSOR_ALIGN builds.
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        set(TIGRIS_SVE_ALIGN_COMMAND ${CMAKE_C_COMPILER} -std=c11 -fsyntax-only
+        set(TIGRIS_SVE_ALIGN_COMMAND ${CMAKE_C_COMPILER} -std=c99 -fsyntax-only
             -I${CMAKE_CURRENT_SOURCE_DIR}/include -D__ARM_FEATURE_SVE=1
             ${CMAKE_CURRENT_SOURCE_DIR}/src/tigris_mem.c)
         add_test(NAME tensor_align_auto_sve COMMAND ${TIGRIS_SVE_ALIGN_COMMAND})

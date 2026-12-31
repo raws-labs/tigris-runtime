@@ -173,6 +173,7 @@ misra-c2012-2.3 include/tigris.h
 misra-c2012-2.3 include/tigris_config.h
 misra-c2012-2.3 include/tigris_executor.h
 misra-c2012-2.3 src/tigris_executor.c
+misra-c2012-2.3 src/tigris_op_contract.h
 misra-c2012-2.4 include/tigris.h
 misra-c2012-2.4 include/tigris_config.h
 misra-c2012-2.4 include/tigris_executor.h

@@ -3144,6 +3144,35 @@ static int cmsis_tiled_spatial_uses_reference(const tigris_op_t *op)
     }
 }
 
+/* Whether the CMSIS-NN kernel a Conv or Depthwise call gets does not cover its pads or extents. */
+static int cmsis_call_uses_reference(
+    const tigris_plan_t *plan, const tigris_op_t *op, const tigris_mem_t *mem)
+{
+    const int32_t *xs = tigris_tensor_shape(plan, &plan->tensors[tigris_op_inputs(plan, op)[0]]);
+    const int32_t *ys = tigris_tensor_shape(plan, &plan->tensors[tigris_op_outputs(plan, op)[0]]);
+    const int depthwise = op->op_type == TIGRIS_OP_DEPTHWISE;
+    tigris_accel_tile_view_t v;
+    tigris_accel_tile_view(op, mem, xs, ys, &v);
+    const int32_t eh = (op->spatial.kernel_h - 1) * (int32_t)effective_dilation(op->spatial.dilation_h) + 1;
+    const int32_t ew = (op->spatial.kernel_w - 1) * (int32_t)effective_dilation(op->spatial.dilation_w) + 1;
+    const int32_t span_h = (v.out_h - 1) * op->spatial.stride_h + eh;
+    const int32_t span_w = (v.out_w - 1) * op->spatial.stride_w + ew;
+    const int32_t bottom = span_h - v.in_h - v.pad_top;
+    const int32_t right = span_w - v.in_w - v.pad_left;
+
+    /* Conv indexes rows and columns with uint16_t, Depthwise with int16_t. */
+    const int32_t limit = depthwise ? INT16_MAX : UINT16_MAX;
+    if (v.in_h > limit || v.in_w > limit || span_h > limit || span_w > limit)
+        return 1;
+    /* The 1x1 kernels take no pads; a Depthwise of one channel can run as a Conv. */
+    if (eh == 1 && ew == 1 && v.pad_top == 0 && v.pad_left == 0 && (!depthwise || xs[3] == 1))
+        return bottom > 0 || right > 0;
+    /* The DSP kernel clears whole pad rows, past its scratch when they exceed the
+     * kernel; the 3x3 kernel takes one column of right pad. */
+    return depthwise && (v.pad_top > eh || bottom > eh ||
+                         (eh == 3 && ew == 3 && v.pad_top <= 1 && v.pad_left <= 1 && right > 1));
+}
+
 static int pool_quantization_is_compatible(
     const tigris_plan_t *plan, const tigris_op_t *op)
 {
@@ -3662,6 +3691,8 @@ int tigris_accel_try_s8_ref(
         reference = tigris_accel_pre_route(
                         backend, plan, op, op_index, mem->tile.active) ==
                     TIGRIS_ACCEL_ROUTE_S8_REF;
+    if (!reference && backend == TIGRIS_ACCEL_CMSIS_NN && is_conv_or_depthwise(op))
+        reference = cmsis_call_uses_reference(plan, op, mem);
     *handled = reference;
     if (!reference)
         return 0;

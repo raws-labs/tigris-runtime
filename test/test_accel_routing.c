@@ -289,6 +289,83 @@ static void test_cmsis_dilation_and_tile_routes(void)
                    "CMSIS-NN tiled Depthwise routes to s8_ref");
 }
 
+/* Whether the policy runs a one-channel call at stride 1 on s8_ref; pads are top, bottom, left, right. */
+static int cmsis_call_on_reference(tigris_op_type_t type, uint8_t kernel_h, uint8_t kernel_w,
+                                   int32_t in_h, int32_t in_w, const uint16_t pads[4], int tile_w)
+{
+    static const uint8_t weights[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    static int8_t input[70000], output[70000];
+    route_fixture_t fx;
+    tigris_mem_t mem;
+    void *ptrs[2];
+    int handled = -1;
+    build_fixture(&fx, type, 0);
+    fx.plan.weight_blob = weights;
+    fx.shapes[1] = in_h;
+    fx.shapes[2] = in_w;
+    fx.shapes[5] = in_h + pads[0] + pads[1] - kernel_h + 1;
+    fx.shapes[6] = in_w + pads[2] + pads[3] - kernel_w + 1;
+    fx.op.spatial.kernel_h = kernel_h;
+    fx.op.spatial.kernel_w = kernel_w;
+    fx.op.spatial.dilation_h = 1;
+    fx.op.spatial.pad_top = pads[0];
+    fx.op.spatial.pad_bottom = pads[1];
+    fx.op.spatial.pad_left = pads[2];
+    fx.op.spatial.pad_right = pads[3];
+    init_mem(&mem, ptrs, output, &fx, tile_w != 0);
+    ptrs[0] = input;
+    if (tile_w != 0) {              /* the leftmost tile */
+        mem.tile.width_tiled = 1;
+        mem.tile.pad_left = pads[2];
+        mem.tile.out_w = tile_w;
+        mem.tile.in_w = tile_w + kernel_w - 1 - pads[2];
+    }
+    if (tigris_accel_try_s8_ref(TIGRIS_ACCEL_CMSIS_NN, &fx.plan, &fx.op, 0, &mem, NULL, &handled) != 0)
+        return -1;
+    return handled;
+}
+
+/* The vendor kernels take only leading pads and narrow indices. */
+static void test_cmsis_call_geometry_routes(void)
+{
+    printf("  test_cmsis_call_geometry_routes...\n");
+    static const struct {
+        const char *name;
+        tigris_op_type_t type;
+        uint8_t kernel_h, kernel_w;
+        int32_t in_h, in_w;
+        uint16_t pads[4];
+        int tile_w;
+        int reference;
+    } cases[] = {
+        {"1x1 Conv without pads", TIGRIS_OP_CONV, 1, 1, 4, 4, {0, 0, 0, 0}, 0, 0},
+        {"1x1 Conv with leading pads", TIGRIS_OP_CONV, 1, 1, 4, 4, {1, 1, 1, 1}, 0, 0},
+        {"1x1 Conv with a bottom pad", TIGRIS_OP_CONV, 1, 1, 4, 4, {0, 1, 0, 0}, 0, 1},
+        {"1x1 Conv with a right pad", TIGRIS_OP_CONV, 1, 1, 4, 4, {0, 0, 0, 1}, 0, 1},
+        {"a tile of it that ends before the pad", TIGRIS_OP_CONV, 1, 1, 4, 4, {0, 0, 0, 1}, 3, 0},
+        {"3x3 Conv with a right pad of 2", TIGRIS_OP_CONV, 3, 3, 4, 4, {0, 0, 0, 2}, 0, 0},
+        {"one-channel 1x1 Depthwise with a right pad", TIGRIS_OP_DEPTHWISE, 1, 1, 4, 4, {0, 0, 0, 1}, 0, 1},
+        {"3x3 Depthwise with a right pad of 1", TIGRIS_OP_DEPTHWISE, 3, 3, 4, 4, {1, 1, 1, 1}, 0, 0},
+        {"3x3 Depthwise with a right pad of 2", TIGRIS_OP_DEPTHWISE, 3, 3, 4, 4, {0, 0, 1, 2}, 0, 1},
+        {"3x3 Depthwise with pads of 2", TIGRIS_OP_DEPTHWISE, 3, 3, 4, 4, {2, 2, 2, 2}, 0, 0},
+        {"Depthwise with pad rows up to the kernel", TIGRIS_OP_DEPTHWISE, 2, 3, 4, 4, {2, 2, 1, 1}, 0, 0},
+        {"Depthwise with more top rows", TIGRIS_OP_DEPTHWISE, 2, 3, 4, 4, {3, 0, 1, 1}, 0, 1},
+        {"Depthwise with more bottom rows", TIGRIS_OP_DEPTHWISE, 2, 3, 4, 4, {0, 3, 1, 1}, 0, 1},
+        {"widest Conv", TIGRIS_OP_CONV, 1, 3, 1, 65534, {0, 0, 1, 0}, 0, 0},
+        {"Conv one column wider", TIGRIS_OP_CONV, 1, 3, 1, 65534, {0, 0, 2, 0}, 0, 1},
+        {"a tile of a wide Conv", TIGRIS_OP_CONV, 1, 3, 1, 65536, {0, 0, 2, 0}, 100, 0},
+        {"tallest Conv", TIGRIS_OP_CONV, 3, 1, 65535, 1, {0, 0, 0, 0}, 0, 0},
+        {"Conv one row taller", TIGRIS_OP_CONV, 3, 1, 65536, 1, {0, 0, 0, 0}, 0, 1},
+        {"widest Depthwise", TIGRIS_OP_DEPTHWISE, 1, 3, 1, 32767, {0, 0, 0, 0}, 0, 0},
+        {"Depthwise one column wider", TIGRIS_OP_DEPTHWISE, 1, 3, 1, 32768, {0, 0, 0, 0}, 0, 1},
+        {"Depthwise one row taller", TIGRIS_OP_DEPTHWISE, 3, 1, 32768, 1, {0, 0, 0, 0}, 0, 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        TEST_ASSERT_EQ(cmsis_call_on_reference(cases[i].type, cases[i].kernel_h, cases[i].kernel_w, cases[i].in_h,
+                                               cases[i].in_w, cases[i].pads, cases[i].tile_w),
+                       cases[i].reference, cases[i].name);
+}
+
 static void test_unit_dilation_keeps_esp_adapter(void)
 {
     printf("  test_unit_dilation_keeps_esp_adapter...\n");
@@ -1131,6 +1208,7 @@ int main(void)
     printf("TiGrIS Accelerator Routing Tests\n\n");
     test_esp_dilated_ops_route_reference();
     test_cmsis_dilation_and_tile_routes();
+    test_cmsis_call_geometry_routes();
     test_cmsis_plain_height_tile_routes_adapter();
     test_unit_dilation_keeps_esp_adapter();
     test_depthwise_multiplier_routes_adapter();

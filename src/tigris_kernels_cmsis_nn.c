@@ -22,6 +22,7 @@
 
 #include "arm_nnfunctions.h"
 #include <limits.h>
+#include <string.h>
 
 /* Scratch reservation.
  *
@@ -109,21 +110,6 @@ static void cmsis_conv_setup(
                                .w = op->spatial.kernel_w, .c = input->c };
 }
 
-/* Scratch of a Conv call. With MVE a row convolution can take either vendor
- * kernel, depending on the pads of the tile, so it gets the larger one. */
-static int32_t cmsis_conv_scratch(
-    const cmsis_nn_conv_params *params, const cmsis_nn_dims *input,
-    const cmsis_nn_dims *filter, const cmsis_nn_dims *output)
-{
-    int32_t bytes = arm_convolve_wrapper_s8_get_buffer_size(params, input, filter, output);
-#if defined(ARM_MATH_MVEI)
-    int32_t general = arm_convolve_s8_get_buffer_size(input, filter);
-    if (bytes >= 0 && general > bytes)
-        bytes = general;
-#endif
-    return bytes;
-}
-
 /* The same for a Depthwise call; depthwise weights are [KH, KW, OC]. */
 static void cmsis_dw_setup(
     const tigris_op_t *op, const cmsis_nn_dims *input, const cmsis_nn_dims *output,
@@ -139,6 +125,45 @@ static void cmsis_dw_setup(
     *filter = (cmsis_nn_dims){ .n = 1, .h = op->spatial.kernel_h,
                                .w = op->spatial.kernel_w, .c = output->c };
 }
+
+#if defined(ARM_MATH_MVEI)
+/* Whether the MVE 1xN kernel would run and fail: right pads it does not take,
+ * or any width tile, whose pads differ from tile to tile. */
+static int cmsis_row_kernel_fails(
+    cmsis_nn_tile stride, cmsis_nn_tile pad, cmsis_nn_tile dilation, int width_tiled,
+    const cmsis_nn_dims *input, const cmsis_nn_dims *filter, const cmsis_nn_dims *output)
+{
+    if (input->h != 1 || filter->h != 1 || dilation.w != 1 || (stride.w * input->c) % 4 != 0)
+        return 0;
+    if (filter->w == 1 && pad.w == 0 && pad.h == 0 && dilation.h == 1)
+        return 0;    /* the 1x1 kernels */
+    int32_t right = (output->w - 1) * stride.w + filter->w - input->w - pad.w;
+    return width_tiled || pad.h != 0 || output->h != 1 || (right != pad.w && right != pad.w + 1) ||
+           (stride.w != 1 && right > 1);
+}
+
+/* Bytes of zeros for a missing Depthwise bias: the MVE kernel works in blocks
+ * of 124 channels and offsets the bias pointer without a check. */
+static int32_t cmsis_dw_zero_bias(const int32_t *bias, const cmsis_nn_dims *input, const cmsis_nn_dims *output)
+{
+    return !bias && input->c == output->c && output->c > 124 ? (output->c * 4 + 15) & ~15 : 0;
+}
+
+/* Whether the plan runs an operator in tiles that split its width. */
+static int cmsis_width_tiled(const tigris_plan_t *plan, uint16_t index)
+{
+    for (uint16_t s = 0; s < plan->header->num_stages; s++) {
+        const tigris_stage_t *stage = &plan->stages[s];
+        if (tigris_stage_tiles(plan, stage).axis != TIGRIS_TILE_AXIS_HW)
+            continue;
+        const uint16_t *ops = tigris_stage_ops(plan, stage);
+        for (uint16_t i = 0; i < stage->ops_count; i++)
+            if (ops[i] == index)
+                return 1;
+    }
+    return 0;
+}
+#endif
 
 static int adapt_conv2d(
     const tigris_plan_t *plan, const tigris_op_t *op, const tigris_mem_t *mem)
@@ -178,18 +203,22 @@ static int adapt_conv2d(
      * 1x1 / stride-1 / pad-0 / dilation-1, the 1xN kernel for row convs, and
      * im2col otherwise. The fast/DSP/MVE paths read weights, bias and scratch
      * with wide loads: weights are 16-aligned by the compiler, scratch here. */
-    int32_t buf_size = cmsis_conv_scratch(
+    int32_t buf_size = arm_convolve_wrapper_s8_get_buffer_size(
         &conv_params, &input_dims, &filter_dims, &output_dims);
+#if defined(ARM_MATH_MVEI)
+    const int general = cmsis_row_kernel_fails(
+        conv_params.stride, conv_params.padding, conv_params.dilation,
+        mem->tile.active && mem->tile.width_tiled, &input_dims, &filter_dims, &output_dims);
+    if (general)
+        buf_size = arm_convolve_s8_get_buffer_size(&input_dims, &filter_dims);
+#endif
     uint8_t *scratch = cmsis_scratch(mem, buf_size > 0 ? (uint32_t)buf_size : 0);
     if (!scratch)
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
 
 #if defined(ARM_MATH_MVEI)
-    /* The MVE 1xN kernel takes no left pad but half of the total. */
-    int32_t pads = (output_dims.w - 1) * conv_params.stride.w + filter_dims.w - input_dims.w;
-    if (input_dims.h == 1 && filter_dims.h == 1 && conv_params.dilation.w == 1 &&
-        conv_params.padding.w != pads / 2)
+    if (general)
         return arm_convolve_s8(&ctx, &conv_params, &quant, &input_dims, X, &filter_dims, W,
                                &bias_dims, B, NULL, &output_dims, Y) == ARM_CMSIS_NN_SUCCESS ? 0 : -1;
 #endif
@@ -241,11 +270,30 @@ static int adapt_depthwise_conv2d(
      * which needs the same alignment as the Conv kernels. */
     int32_t buf_size = arm_depthwise_conv_wrapper_s8_get_buffer_size(
         &dw_params, &input_dims, &filter_dims, &output_dims);
+#if defined(ARM_MATH_MVEI)
+    /* With one input channel the wrapper runs a Conv, which can take the 1xN kernel. */
+    const int general = C == 1 && OC > 1 && cmsis_row_kernel_fails(
+        dw_params.stride, dw_params.padding, dw_params.dilation,
+        mem->tile.active && mem->tile.width_tiled, &input_dims, &filter_dims, &output_dims);
+    if (general)
+        buf_size = 0;
+    const int32_t zeros = cmsis_dw_zero_bias(B, &input_dims, &output_dims);
+    buf_size += zeros;
+#endif
     uint8_t *scratch = cmsis_scratch(mem, buf_size > 0 ? (uint32_t)buf_size : 0);
     if (!scratch)
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
 
+#if defined(ARM_MATH_MVEI)
+    if (zeros > 0) {
+        B = memset(scratch, 0, (size_t)zeros);
+        ctx = (cmsis_nn_context){ .buf = scratch + zeros, .size = buf_size - zeros };
+    }
+    if (general)
+        return arm_depthwise_conv_s8(&ctx, &dw_params, &quant, &input_dims, X, &filter_dims, W,
+                                     &bias_dims, B, &output_dims, Y) == ARM_CMSIS_NN_SUCCESS ? 0 : -1;
+#endif
     arm_cmsis_nn_status status = arm_depthwise_conv_wrapper_s8(
         &ctx, &dw_params, &quant,
         &input_dims, X,
@@ -313,11 +361,10 @@ static int adapt_fully_connected(
         return -1;
     cmsis_nn_context ctx = { .buf = scratch, .size = buf_size };
     if (buf_size > 0) {
-        /* The DSP/MVE arm_fully_connected_s8 reads a precomputed per-output
-         * kernel sum (input_offset folded) from ctx->buf; the plain-C path
-         * ignores it. Compute it the way CMSIS-NN does internally. */
+        /* The MVE kernels take the kernel sums (input_offset folded) and the
+         * bias from ctx->buf and ignore their bias argument. */
         arm_vector_sum_s8((int32_t *)scratch, IC, OC, W,
-                          fc_params.input_offset, 0, NULL);
+                          fc_params.input_offset, 0, B);
     }
 
     arm_cmsis_nn_status status;
@@ -426,12 +473,21 @@ static uint32_t cmsis_op_scratch(const tigris_plan_t *plan, uint16_t index, uint
             cmsis_nn_conv_params cp;
             cmsis_conv_setup(op, &id, &od, op->spatial.pad_top,
                              op->spatial.pad_left, &cp, &fd);
-            s = cmsis_conv_scratch(&cp, &id, &fd, &od);
+            s = arm_convolve_wrapper_s8_get_buffer_size(&cp, &id, &fd, &od);
+#if defined(ARM_MATH_MVEI)
+            if (cmsis_row_kernel_fails(cp.stride, cp.padding, cp.dilation,
+                                       id.h == 1 && cmsis_width_tiled(plan, index), &id, &fd, &od))
+                s = arm_convolve_s8_get_buffer_size(&id, &fd);
+#endif
         } else {
             cmsis_nn_dw_conv_params dp;
             cmsis_dw_setup(op, &id, &od, op->spatial.pad_top,
                            op->spatial.pad_left, &dp, &fd);
             s = arm_depthwise_conv_wrapper_s8_get_buffer_size(&dp, &id, &fd, &od);
+#if defined(ARM_MATH_MVEI)
+            if (s >= 0)
+                s += cmsis_dw_zero_bias((const int32_t *)tigris_op_bias(plan, op), &id, &od);
+#endif
         }
         /* tigris_accel_channel_quant expands a per-tensor multiplier
          * unless it already covers every output channel. */

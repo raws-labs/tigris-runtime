@@ -1604,13 +1604,16 @@ static void test_concat_s8_small_scales(void)
  * values +-95 and +-57 on the exact halves +-7.5 and +-4.5. */
 static const int8_t tie_codes[] = {85, -105, 47, -67};
 static const int8_t tie_expected[] = {11, -5, 8, -2};
+static const int8_t tie_expected_even[] = {11, -5, 7, -1};
 
-static void run_tie_case(const char *what, uint8_t type, int pool_rounding,
+static void run_tie_case(const char *what, uint32_t flags, uint8_t type, int pool_rounding,
                          const int32_t *x_shape, const int32_t *y_shape,
                          const int8_t *x, int nx, const int8_t *expected, int ny)
 {
     plan_reset();
     tigris_plan_t plan;
+    test_header.version = flags ? TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE : 0u;
+    test_header.flags = flags;
     uint16_t in_qp = add_quant_param(3.0f / 64.0f, -10, 1, NULL, NULL);
     uint16_t out_qp = add_quant_param(38.0f / 64.0f, 3, 1, NULL, NULL);
     uint16_t t_x = add_tensor(&plan, "x", x_shape, 4, 3, (uint32_t)nx, in_qp);
@@ -1641,28 +1644,35 @@ static void run_tie_case(const char *what, uint8_t type, int pool_rounding,
 
 /* Every operator that carries its input values to a differently quantized
  * output re-encodes them with one formula, so all of them round the same
- * exact halves away from zero. */
+ * exact halves the same way: to even where the plan says so, otherwise away
+ * from zero. Averages round them away from zero under either rule. */
 static void test_passthrough_requant_ties_s8(void)
 {
     printf("  test_passthrough_requant_ties_s8...\n");
     int32_t vec[] = {1, 1, 1, 4}, flat[] = {1, 4, 1, 1}, pair[] = {1, 1, 2, 4};
-    const int8_t clamped[] = {11, 3, 8, 3};
-    run_tie_case("relu ties", TIGRIS_OP_RELU, 0, vec, vec, tie_codes, 4, clamped, 4);
-    run_tie_case("relu6 ties", TIGRIS_OP_RELU6, 0, vec, vec, tie_codes, 4, clamped, 4);
-    run_tie_case("global max pool ties", TIGRIS_OP_GLOBAL_MAX, 0, vec, vec, tie_codes, 4,
-                 tie_expected, 4);
-    run_tie_case("reshape ties", TIGRIS_OP_RESHAPE, 0, vec, flat, tie_codes, 4,
-                 tie_expected, 4);
-    run_tie_case("max pool ties", TIGRIS_OP_MAX_POOL, 0, vec, vec, tie_codes, 4,
-                 tie_expected, 4);
-    run_tie_case("resize nearest ties", TIGRIS_OP_RESIZE, 0, vec, vec, tie_codes, 4,
-                 tie_expected, 4);
+    const int8_t clamped[] = {11, 3, 8, 3}, clamped_even[] = {11, 3, 7, 3};
+    static const struct { const char *what; uint8_t type; } ops[] = {
+        {"relu ties", TIGRIS_OP_RELU}, {"relu6 ties", TIGRIS_OP_RELU6},
+        {"global max pool ties", TIGRIS_OP_GLOBAL_MAX}, {"reshape ties", TIGRIS_OP_RESHAPE},
+        {"max pool ties", TIGRIS_OP_MAX_POOL}, {"resize nearest ties", TIGRIS_OP_RESIZE},
+    };
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        const int32_t *y_shape = ops[i].type == TIGRIS_OP_RESHAPE ? flat : vec;
+        const int relu = ops[i].type == TIGRIS_OP_RELU || ops[i].type == TIGRIS_OP_RELU6;
+        run_tie_case(ops[i].what, 0u, ops[i].type, 0, vec, y_shape, tie_codes, 4,
+                     relu ? clamped : tie_expected, 4);
+        run_tie_case(ops[i].what, TIGRIS_FLAG_QUANTIZE_TIES_EVEN, ops[i].type, 0, vec, y_shape,
+                     tie_codes, 4, relu ? clamped_even : tie_expected_even, 4);
+    }
     /* Centered pairs that sum to +-190 and +-114 average to the same halves. */
     const int8_t pooled[] = {80, -100, 40, -60, 90, -110, 54, -74};
-    run_tie_case("average pool ties", TIGRIS_OP_AVG_POOL, 0, pair, vec, pooled, 8,
-                 tie_expected, 4);
-    run_tie_case("global average pool ties", TIGRIS_OP_GLOBAL_AVG, 1, pair, vec, pooled, 8,
-                 tie_expected, 4);
+    for (uint32_t flags = 0u; flags <= TIGRIS_FLAG_QUANTIZE_TIES_EVEN;
+         flags += TIGRIS_FLAG_QUANTIZE_TIES_EVEN) {
+        run_tie_case("average pool ties", flags, TIGRIS_OP_AVG_POOL, 0, pair, vec, pooled, 8,
+                     tie_expected, 4);
+        run_tie_case("global average pool ties", flags, TIGRIS_OP_GLOBAL_AVG, 1, pair, vec,
+                     pooled, 8, tie_expected, 4);
+    }
 
     plan_reset();
     tigris_plan_t plan;
@@ -1706,6 +1716,69 @@ static void test_passthrough_requant_ties_s8(void)
                        "concat without input quantization");
         TEST_ASSERT_EQ(((int8_t *)ptrs[t_w])[i], tie_codes[i],
                        "concat without output quantization");
+    }
+}
+
+/* One pair of equal codes through `type`, between two quantizations. */
+static void run_rule_case(const char *what, uint8_t type, uint32_t version, uint32_t flags,
+                          float in_scale, float out_scale, int8_t code, int8_t expected)
+{
+    plan_reset();
+    tigris_plan_t plan;
+    test_header.version = version;
+    test_header.flags = flags;
+    int32_t shape[] = {1, 1, 1, 2};
+    uint16_t t_x = add_tensor(&plan, "x", shape, 4, 3, 2, add_quant_param(in_scale, 0, 1, NULL, NULL));
+    uint16_t t_y = add_tensor(&plan, "y", shape, 4, 3, 2, add_quant_param(out_scale, 0, 1, NULL, NULL));
+    one_op_s8(&plan, type, &t_x, 1, &t_y, 1, TIGRIS_NO_WEIGHT);
+
+    void *ptrs[MAX_TENSORS]; uint8_t fast[256], slow[16]; tigris_mem_t mem;
+    tigris_mem_init(&mem, ptrs, test_header.num_tensors, fast, sizeof(fast), slow, sizeof(slow));
+    tigris_mem_alloc_fast(&mem, t_x, 2); memset(ptrs[t_x], code, 2);
+    tigris_mem_alloc_fast(&mem, t_y, 2);
+    TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL), 0, what);
+    TEST_ASSERT_EQ(((int8_t *)ptrs[t_y])[0], expected, what);
+}
+
+/* Kernels that compute in float32 follow the plan's rule at exact halves:
+ * sigmoid(0) and an even softmax pair are 0.5, Elu keeps 2.5, HardSwish 5.5,
+ * which TFLite's 16-bit arithmetic rounds down. */
+static void test_float_result_ties_s8(void)
+{
+    printf("  test_float_result_ties_s8...\n");
+    static const struct { const char *what; uint8_t type; int8_t code, away, even; } cases[] = {
+        {"sigmoid tie", TIGRIS_OP_SIGMOID, 0, 1, 0},
+        {"softmax tie", TIGRIS_OP_SOFTMAX, 0, 1, 0},
+        {"elu tie", TIGRIS_OP_ELU, 5, 3, 2},
+        {"leaky relu tie", TIGRIS_OP_LEAKY_RELU, 5, 3, 2},
+        {"hardswish tie", TIGRIS_OP_HARDSWISH, 11, 5, 6},
+        {"abs tie", TIGRIS_OP_ABS, -5, 3, 2},
+        {"rescale tie", TIGRIS_OP_QUANTIZE, 5, 3, 2},
+        {"resize linear tie", TIGRIS_OP_RESIZE_LINEAR, 5, 3, 2},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        run_rule_case(cases[i].what, cases[i].type, TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE, 0u,
+                      0.5f, 1.0f, cases[i].code, cases[i].away);
+        run_rule_case(cases[i].what, cases[i].type, TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE,
+                      TIGRIS_FLAG_QUANTIZE_TIES_EVEN, 0.5f, 1.0f, cases[i].code, cases[i].even);
+    }
+}
+
+/* TFLite's relu scales by a fixed-point multiplier that it applies in two
+ * roundings: a quarter becomes a half, then 1. An input scale far above the
+ * output's saturates. A plan older than the rule keeps the single rounding. */
+static void test_relu_s8_tflite_scaling(void)
+{
+    printf("  test_relu_s8_tflite_scaling...\n");
+    const uint32_t rule = TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE;
+    const uint8_t types[] = {TIGRIS_OP_RELU, TIGRIS_OP_RELU6};
+    for (int i = 0; i < 2; i++) {
+        run_rule_case("relu rounds as TFLite", types[i], rule, 0u, 0.125f, 0.5f, 1, 1);
+        run_rule_case("relu rounds once", types[i], rule - 1u, 0u, 0.125f, 0.5f, 1, 0);
+        run_rule_case("relu rounds once to even", types[i], rule, TIGRIS_FLAG_QUANTIZE_TIES_EVEN,
+                      0.125f, 0.5f, 1, 0);
+        run_rule_case("relu clamps below zero", types[i], rule, 0u, 0.125f, 0.5f, -100, 0);
+        run_rule_case("relu saturates", types[i], rule, 0u, 1099511627776.0f, 0.03125f, 1, 127);
     }
 }
 
@@ -2564,6 +2637,8 @@ int main(void)
     test_concat_s8_height();
     test_concat_s8_small_scales();
     test_passthrough_requant_ties_s8();
+    test_float_result_ties_s8();
+    test_relu_s8_tflite_scaling();
     test_concat_requant_all_codes_s8();
     test_depthwise_multiplier_s8();
     test_pad_s8();

@@ -272,6 +272,12 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     target_include_directories(test_cmsis_arena PRIVATE test/cmsis_stub)
     target_link_libraries(test_cmsis_arena tigris_runtime)
 
+    # The same test with the paths that exist only for MVE builds.
+    add_executable(test_cmsis_arena_mve test/test_cmsis_arena.c src/tigris_kernels_cmsis_nn.c)
+    target_compile_definitions(test_cmsis_arena_mve PRIVATE TIGRIS_HAS_CMSIS_NN ARM_MATH_MVEI)
+    target_include_directories(test_cmsis_arena_mve PRIVATE src test/cmsis_stub)
+    target_link_libraries(test_cmsis_arena_mve tigris_runtime)
+
     add_executable(test_global_reduce test/test_global_reduce.c)
     target_link_libraries(test_global_reduce tigris_runtime)
 
@@ -543,6 +549,7 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     add_test(NAME iface COMMAND test_iface)
     add_test(NAME accel_routing COMMAND test_accel_routing)
     add_test(NAME cmsis_arena COMMAND test_cmsis_arena)
+    add_test(NAME cmsis_arena_mve COMMAND test_cmsis_arena_mve)
     add_test(NAME global_reduce COMMAND test_global_reduce)
     add_test(NAME tiled_transpose COMMAND test_tiled_transpose)
     add_test(NAME tiled_rows COMMAND test_tiled_rows)

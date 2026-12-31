@@ -247,7 +247,7 @@ around the kernel dispatch function or disable the idle-task check.
 ## Further reading
 
 - [Getting started](https://tigris-ml.dev/getting-started/quickstart/)
-- [Compiler and plan compatibility data](https://github.com/raws-labs/tigris/blob/main/compatibility.json)
+- [Compiler and plan compatibility data](https://github.com/raws-labs/tigris/blob/develop/compatibility.json)
 - [Runtime integration](https://tigris-ml.dev/runtime/integration)
 - [Runtime API](https://tigris-ml.dev/runtime/api-reference)
 - [Memory model](https://tigris-ml.dev/architecture/memory-model)

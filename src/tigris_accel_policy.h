@@ -226,7 +226,9 @@ typedef enum {
 tigris_accel_tile_kind_t tigris_accel_tile_kind(const tigris_tile_ctx_t *tile);
 
 /**
- * Execute the reference route selected by tigris_accel_pre_route().
+ * Execute the reference route selected by tigris_accel_pre_route(), or by the
+ * pads and extents of the current call: a CMSIS-NN Conv or Depthwise whose
+ * vendor kernel does not cover them runs on s8_ref, tile by tile.
  *
  * @param handled  Set to 1 when s8_ref ran, or 0 when the caller should invoke
  *                 its accelerated adapter.

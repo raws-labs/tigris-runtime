@@ -41,6 +41,8 @@ jobs:
         working-directory: examples/esp32/getting-started
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Build the ESP-IDF example
         run: |
           . "$IDF_PATH/export.sh"
@@ -54,6 +56,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Check the version sources state the tag
         # The registry refuses a version it already holds, and a failed upload
         # is fixed with a new patch release rather than a re-tag, so a stale

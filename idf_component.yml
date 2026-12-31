@@ -33,19 +33,23 @@ dependencies:
 examples:
   - path: examples/esp32/getting-started
 files:
-  use_gitignore: true
   # Ship the nested getting-started example (and its embedded plan/reference).
   # `include` overrides the excludes below (incl. the *.tgrs rule).
   include:
     - "examples/esp32/getting-started/**/*"
   exclude:
-    - "build/**/*"
+    - "**/build/**/*"
+    - "**/build-*/**/*"
+    - "**/*.o"
+    - "**/*.a"
+    - "**/compile_commands.json"
+    - "**/__pycache__/**/*"
+    - "**/.*"
+    - "**/.*/**/*"
     - "examples/posix/**/*"
     - "test/**/*"
     - "docs/**/*"
     - "scripts/**/*"
     - "cmake/**/*"
-    - ".github/**/*"
-    - ".git"
     - "CONTRIBUTING.md"
     - "**/*.tgrs"

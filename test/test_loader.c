@@ -3,6 +3,8 @@
  * @brief Native POSIX tests for the tigris plan loader.
  */
 
+#define _POSIX_C_SOURCE 200112L /* posix_memalign */
+
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -211,7 +213,7 @@ static void build_minimal_plan(uint8_t *buf)
 static void test_section_directory_guards(void)
 {
     printf("  test_section_directory_guards...\n");
-    _Alignas(4) uint8_t buf[MINIMAL_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[MINIMAL_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_minimal_plan(buf);
@@ -250,7 +252,7 @@ static void test_section_directory_guards(void)
 static void test_memory_section(void)
 {
     printf("  test_memory_section...\n");
-    _Alignas(4) uint8_t buf[MINIMAL_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[MINIMAL_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_section_entry_t *dir =
         (tigris_section_entry_t *)(buf + sizeof(tigris_file_header_t));
@@ -293,7 +295,7 @@ static void test_memory_section(void)
 static void test_pool_alignment_guards(void)
 {
     printf("  test_pool_alignment_guards...\n");
-    _Alignas(4) uint8_t buf[MINIMAL_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[MINIMAL_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_file_header_t *hdr;
 
@@ -355,7 +357,7 @@ static void build_quant_plan(uint8_t *buf)
 static void test_quant_plan_tables(void)
 {
     printf("  test_quant_plan_tables...\n");
-    _Alignas(4) uint8_t buf[QUANT_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[QUANT_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_quant_plan(buf);
@@ -374,7 +376,7 @@ static void test_quant_plan_tables(void)
 static void test_counted_sections_required(void)
 {
     printf("  test_counted_sections_required...\n");
-    _Alignas(4) uint8_t buf[MINIMAL_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[MINIMAL_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_file_header_t *hdr;
 
@@ -494,7 +496,7 @@ static void build_staged_plan(uint8_t *buf)
 static void test_chain_limit_guards(void)
 {
     printf("  test_chain_limit_guards...\n");
-    _Alignas(4) uint8_t buf[STAGED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[STAGED_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_stage_t *stages;
 
@@ -591,7 +593,7 @@ static void test_chain_limit_guards(void)
 static void test_stage_schedule_guards(void)
 {
     printf("  test_stage_schedule_guards...\n");
-    _Alignas(4) uint8_t buf[STAGED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[STAGED_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_staged_plan(buf);
@@ -1214,7 +1216,7 @@ static void test_tile_reads_its_band(void)
 static tigris_exec_error_t run_band_tile(const tigris_plan_t *plan, const float *x, float *y,
                                          float *z, tigris_exec_stats_t *stats)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[512], slow[4096];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[512], slow[4096];
     void *pointers[3] = {NULL, NULL, NULL};
     tigris_mem_t mem;
     TEST_ASSERT_EQ(tigris_mem_init(&mem, pointers, 3, fast, sizeof(fast), slow, sizeof(slow)),
@@ -1646,7 +1648,7 @@ static void test_band_input_extents_run(void)
             free(buf);
             continue;
         }
-        _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256], slow[1024];
+        TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256], slow[1024];
         void *pointers[4] = {NULL, NULL, NULL, NULL};
         tigris_mem_t mem;
         tigris_exec_stats_t stats;
@@ -1828,7 +1830,7 @@ static void test_lone_band_op(void)
                             best = j;
                     expected[(r * width + c) * channels + d] = best;
                 }
-        _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[512], slow[2048];
+        TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[512], slow[2048];
         void *pointers[2] = {NULL, NULL};
         tigris_mem_t mem;
         tigris_exec_stats_t stats;
@@ -1863,7 +1865,7 @@ static void test_chain_member_runs_from_its_head(void)
     tigris_file_header_t *hdr = (tigris_file_header_t *)buf;
     tigris_section_entry_t *dir = (tigris_section_entry_t *)(buf + hdr->section_dir_off);
     ((tigris_stage_t *)(buf + dir[2].offset))[0].chain_id = 1;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256], slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256], slow[256];
     void *pointers[2] = {NULL, NULL};
     tigris_mem_t mem;
     TEST_ASSERT_EQ(tigris_mem_init(&mem, pointers, 2, fast, sizeof(fast), slow, sizeof(slow)),
@@ -2023,7 +2025,7 @@ static void build_compressed_weight_plan(uint8_t *buf)
 static void test_compressed_block_guards(void)
 {
     printf("  test_compressed_block_guards...\n");
-    _Alignas(4) uint8_t buf[WEIGHT_BLOCK_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[WEIGHT_BLOCK_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_compressed_weight_plan(buf);
@@ -2082,7 +2084,7 @@ static void build_referenced_plan(uint8_t *buf)
 static void test_cross_reference_guards(void)
 {
     printf("  test_cross_reference_guards...\n");
-    _Alignas(4) uint8_t buf[REFERENCED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[REFERENCED_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_referenced_plan(buf);
@@ -2383,7 +2385,7 @@ static void tiled_plan_to_v9(uint8_t *buf)
 static void test_reduce_mean_contract(void)
 {
     printf("  test_reduce_mean_contract...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
 
     /* [1, 4, 8] with the middle axis collapsed, kept at one. */
@@ -2450,7 +2452,7 @@ static void test_reduce_mean_contract(void)
 static void test_op_attribute_kinds(void)
 {
     printf("  test_op_attribute_kinds...\n");
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_op_attribute_t *attr;
 
@@ -2510,7 +2512,7 @@ static void test_op_attribute_kinds(void)
 static void test_op_attribute_payloads(void)
 {
     printf("  test_op_attribute_payloads...\n");
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_op_attribute_t *attr;
     float value;
@@ -2602,7 +2604,7 @@ static void test_op_attribute_payloads(void)
 /* Schema 10's record states the scheduling choices alone, in 32 bytes. */
 static void test_compact_tile_record(void)
 {
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     build_tiled_stage_plan(buf, TIGRIS_OP_TRANSPOSE, 3u);
     plan_set_version(buf, TIGRIS_SCHEMA_VERSION_V10);
@@ -2643,7 +2645,7 @@ static void test_compact_tile_record(void)
 static void test_tiled_conversion_contract(void)
 {
     printf("  test_tiled_conversion_contract...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_tiled_stage_plan(buf, TIGRIS_OP_TRANSPOSE, 3);
@@ -2690,7 +2692,7 @@ static void test_tiled_conversion_contract(void)
 static void test_tiled_reduction_contract(void)
 {
     printf("  test_tiled_reduction_contract...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     int32_t *shapes;
 
@@ -2722,7 +2724,7 @@ static void test_tiled_reduction_contract(void)
 static void test_transpose_attribute_guards(void)
 {
     printf("  test_transpose_attribute_guards...\n");
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_transpose_plan(buf);
@@ -2796,7 +2798,7 @@ static void test_transpose_attribute_guards(void)
 static void test_declared_interface_dtype_contract(void)
 {
     printf("  test_declared_interface_dtype_contract...\n");
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_tensor_t *tensors;
 
@@ -2920,7 +2922,7 @@ static void build_split_plan(uint8_t *buf)
 static void test_split_contract(void)
 {
     printf("  test_split_contract...\n");
-    _Alignas(4) uint8_t buf[SPLIT_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[SPLIT_PLAN_SIZE];
     tigris_plan_t plan;
     int32_t *shapes;
     tigris_tensor_t *tensors;
@@ -2979,7 +2981,7 @@ static void test_split_contract(void)
 static void test_a_refused_plan_names_the_build_it_wants(void)
 {
     printf("  test_a_refused_plan_names_the_build_it_wants...\n");
-    _Alignas(4) uint8_t buf[STAGED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[STAGED_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_plan_limits_t required;
     tigris_plan_limits_t build;
@@ -3042,7 +3044,7 @@ static void build_unary_plan(uint8_t *buf)
 static void test_rank4_row_band_contract(void)
 {
     printf("  test_rank4_row_band_contract...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
 
     /* Both sides are the same [1, 2, 4, 8] matrix batch in the model's own
@@ -3071,7 +3073,7 @@ static void test_rank4_row_band_contract(void)
 
 static void check_reshape_band_execution(const tigris_plan_t *plan, uint32_t budget)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256], slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256], slow[512];
     void *pointers[2] = {NULL, NULL};
     float input[32], output[32];
     for (uint32_t i = 0; i < 32u; i++) input[i] = (float)i - 15.0f;
@@ -3095,7 +3097,7 @@ static void check_reshape_band_execution(const tigris_plan_t *plan, uint32_t bud
 static void test_reshape_band_contract(void)
 {
     printf("  test_reshape_band_contract...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     /* Schema 9's record states the band's counts; schema 11 has its own test. */
     build_tiled_stage_plan(buf, TIGRIS_OP_RESHAPE, 3);
@@ -3195,7 +3197,7 @@ static int tile_facts_load(uint8_t *buf, tigris_plan_t *plan)
 static void test_tile_facts_contract(void)
 {
     printf("  test_tile_facts_contract...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_tile_facts_t derived;
     tigris_tile_facts_t *facts = &tiled_record(buf)->facts;
@@ -3330,7 +3332,7 @@ static void build_strided_stripe_plan(uint8_t *buf, uint32_t band)
 static tigris_exec_error_t run_strided_stripe(const tigris_plan_t *plan, const float *input,
                                               float *output, tigris_exec_stats_t *stats)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[512];
     void *pointers[2] = {NULL, NULL};
     tigris_mem_t mem;
     TEST_ASSERT_EQ(tigris_mem_init(&mem, pointers, 2, fast, sizeof(fast), slow, sizeof(slow)),
@@ -3349,7 +3351,7 @@ static tigris_exec_error_t run_strided_stripe(const tigris_plan_t *plan, const f
 static void test_stripe_runs_its_stated_band(void)
 {
     printf("  test_stripe_runs_its_stated_band...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_tile_facts_t derived;
     tigris_exec_stats_t stats;
@@ -3428,7 +3430,7 @@ static void build_reduce_band_plan(uint8_t *buf, uint8_t band)
 static tigris_exec_error_t run_reduce_band(const tigris_plan_t *plan, float *output,
                                            tigris_exec_stats_t *stats)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[512];
     void *pointers[2] = {NULL, NULL};
     float input[48];
     for (uint32_t i = 0; i < 48u; i++)
@@ -3451,7 +3453,7 @@ static tigris_exec_error_t run_reduce_band(const tigris_plan_t *plan, float *out
 static void test_stated_band_kind(void)
 {
     printf("  test_stated_band_kind...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_tile_facts_t derived;
     tigris_exec_stats_t stats;
@@ -3557,7 +3559,7 @@ static void test_untileable_matrix_stage(void)
         {TIGRIS_OP_RELU, TIGRIS_BAND_KIND_ROWS, "row"},
         {TIGRIS_OP_TRANSPOSE, TIGRIS_BAND_KIND_TRANSPOSE, "transpose"},
     };
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     float input[32], output[32], expected[32];
     for (uint32_t i = 0; i < 32u; i++)
         input[i] = (float)((i * 7u) % 13u) - 6.0f;
@@ -3574,7 +3576,7 @@ static void test_untileable_matrix_stage(void)
         for (uint32_t version = TIGRIS_SCHEMA_VERSION_V10; version <= TIGRIS_SCHEMA_VERSION_V11; version++) {
             tigris_plan_t plan;
             tigris_exec_stats_t stats;
-            _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[512];
+            TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[512];
             void *pointers[2] = {NULL, NULL};
             tigris_mem_t mem;
             int stated = version >= TIGRIS_SCHEMA_VERSION_V11;
@@ -3696,7 +3698,7 @@ static uint8_t *build_row_band_matmul_plan(int stripe, uint32_t *out_size)
 static void test_stated_stripe_meets_the_stripe_check(void)
 {
     printf("  test_stated_stripe_meets_the_stripe_check...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
 
     /* [1, 2, 4, 8] to [1, 8, 2, 4]. A conversion's record states no band extent. */
@@ -3829,7 +3831,7 @@ static void build_hw_two_input_plan(uint8_t *buf, const int32_t *shape, uint8_t 
 static void test_hw_record_contract(void)
 {
     printf("  test_hw_record_contract...\n");
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_hw_record_plan(buf, TIGRIS_OP_RELU, 2, 4);
@@ -3856,7 +3858,7 @@ static void test_hw_record_contract(void)
                    "a 2D record on a rank-3 stage is refused");
 
     /* A 2D band cuts every operand to its rectangle, so a binary op takes full-shape operands only. */
-    _Alignas(4) uint8_t two[HW_TWO_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t two[HW_TWO_PLAN_SIZE];
     static const int32_t full[4] = {1, 4, 4, 8}, channel[4] = {1, 1, 1, 8}, rows[2] = {4, 8};
     build_hw_two_input_plan(two, full, 4u, 0);
     TEST_ASSERT_EQ(tigris_plan_load(two, sizeof(two), &plan), TIGRIS_OK, "a full-shape Add on a 2D record loads");
@@ -4236,7 +4238,7 @@ static void test_band_kind_fixtures(void)
 static void test_float_section(void)
 {
     printf("  test_float_section...\n");
-    _Alignas(32) uint8_t buf[352] = {0};
+    TEST_ALIGNED(32) uint8_t buf[352] = {0};
     tigris_file_header_t *hdr = (tigris_file_header_t *)buf;
     memcpy(hdr->magic, TIGRIS_MAGIC_BYTES, 4);
     hdr->version = TIGRIS_SCHEMA_VERSION;
@@ -4303,13 +4305,13 @@ static void test_float_section(void)
     tigris_error_t error = tigris_plan_load(buf, sizeof(buf), &plan);
     TEST_ASSERT_EQ(error, TIGRIS_OK, "Dequantize and float Relu load in an int8 plan");
     if (error != TIGRIS_OK) return;
-    _Alignas(32) uint8_t arena[256];
+    TEST_ALIGNED(32) uint8_t arena[256];
     void *ptrs[3];
     tigris_mem_t mem;
     TEST_ASSERT_EQ(tigris_mem_init(&mem, ptrs, 3, arena, sizeof(arena), arena, 0),
                    TIGRIS_MEM_OK, "float section memory initializes");
     int8_t input[4] = {-128, -1, 1, 127};
-    _Alignas(32) float real[4], result[4];
+    TEST_ALIGNED(32) float real[4], result[4];
     ptrs[0] = input; ptrs[1] = real; ptrs[2] = result;
     TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &plan.ops[0], 0, &mem, NULL), 0,
                    "Dequantize executes through int8 dispatch");
@@ -4346,7 +4348,7 @@ static void test_float_section(void)
     error = tigris_plan_load(buf, sizeof(buf), &plan);
     TEST_ASSERT_EQ(error, TIGRIS_OK, "a float32 model input starts a float section");
     if (error != TIGRIS_OK) return;
-    _Alignas(32) float given[4] = {-1.0f, 0.5f, 2.0f, 40.0f};
+    TEST_ALIGNED(32) float given[4] = {-1.0f, 0.5f, 2.0f, 40.0f};
     int8_t encoded[4];
     ptrs[0] = given; ptrs[1] = real; ptrs[2] = encoded;
     TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &plan.ops[0], 0, &mem, NULL), 0,
@@ -4367,7 +4369,7 @@ static void test_float_section(void)
 static void test_operator_semantic_guards(void)
 {
     printf("  test_operator_semantic_guards...\n");
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_unary_plan(buf);
@@ -4594,7 +4596,7 @@ static void build_native_reduction_plan(
 
 static void test_arg_contract(void)
 {
-    _Alignas(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
     tigris_plan_t plan;
     for (int q = 0; q < 2; q++) {
         for (uint8_t kind = TIGRIS_OP_ARG_MAX; kind <= TIGRIS_OP_ARG_MIN; kind++) {
@@ -4669,7 +4671,7 @@ static void test_arg_contract(void)
 
 static void test_reduce_all_contract(void)
 {
-    _Alignas(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
     tigris_plan_t plan;
     for (uint8_t axis = 0; axis < 3u; axis++) {
         build_native_reduction_plan(buf, TIGRIS_OP_REDUCE_ALL, 0, axis);
@@ -4685,7 +4687,7 @@ static void test_reduce_all_contract(void)
 
 static void test_native_reduction_contract(void)
 {
-    _Alignas(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
     tigris_plan_t plan;
     const uint8_t kinds[] = {TIGRIS_OP_REDUCE_MAX, TIGRIS_OP_REDUCE_MIN, TIGRIS_OP_REDUCE_SUM};
     for (size_t k = 0; k < sizeof(kinds); k++) {
@@ -4767,7 +4769,7 @@ static void test_native_reduction_contract(void)
 
 static void test_cumsum_loader_contract(void)
 {
-    _Alignas(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
     tigris_plan_t plan;
     for (int quantized = 0; quantized < 2; quantized++) {
         uint32_t offset = quantized ? 8u : 0u;
@@ -4864,7 +4866,7 @@ static void test_cumsum_loader_contract(void)
 
 static void test_native_reduction_tiling_contract(void)
 {
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE + 12u];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE + 12u];
     tigris_plan_t plan;
     const uint8_t kinds[] = {TIGRIS_OP_REDUCE_MAX, TIGRIS_OP_REDUCE_MIN,
                              TIGRIS_OP_REDUCE_SUM, TIGRIS_OP_CUMSUM};
@@ -4904,7 +4906,7 @@ static void test_native_reduction_tiling_contract(void)
 
 static void test_leading_band_contract(void)
 {
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     /* Schema 9's record states the band's counts; schema 11 has its own test. */
     build_tiled_stage_plan(buf, TIGRIS_OP_REDUCE_MEAN, 3);
@@ -4923,7 +4925,7 @@ static void test_leading_band_contract(void)
     tile->num_tiles = 3;
     tile->receptive_field = 1;
     TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_OK, "leading band loads");
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128], slow[256];
     void *pointers[2] = {NULL, NULL};
     float input[28], output[7];
     for (uint32_t i = 0; i < 28u; i++) input[i] = (float)i - 10.0f;
@@ -4971,7 +4973,7 @@ static void test_leading_band_contract(void)
 
 static void test_gelu_attribute_contract(void)
 {
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
     build_transpose_plan(buf);
     tigris_op_t *op = (tigris_op_t *)(buf + TRANSPOSE_OPS_OFF);
@@ -5010,7 +5012,7 @@ static void test_gelu_attribute_contract(void)
 
 static void test_hard_sigmoid_attribute_contract(void)
 {
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
     build_transpose_plan(buf);
     tigris_op_t *op = (tigris_op_t *)(buf + TRANSPOSE_OPS_OFF);
@@ -5062,7 +5064,7 @@ static void test_hard_sigmoid_attribute_contract(void)
  * carry a per-channel producer's requantization; the output is per tensor. */
 static void test_table_activation_encodings(void)
 {
-    _Alignas(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[NATIVE_REDUCTION_PLAN_SIZE];
     tigris_plan_t plan;
     const uint8_t kinds[] = {TIGRIS_OP_GELU, TIGRIS_OP_HARD_SIGMOID};
     const float hard_sigmoid[2] = {1.0f / 6.0f, 0.5f};
@@ -5097,7 +5099,7 @@ static void test_table_activation_encodings(void)
 
 static void test_activation_attribute_contract(void)
 {
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
     const uint8_t kinds[] = {TIGRIS_OP_LEAKY_RELU, TIGRIS_OP_L2_NORMALIZATION};
     for (size_t k = 0; k < sizeof(kinds); k++) {
@@ -5144,7 +5146,7 @@ static void test_activation_attribute_contract(void)
 
 static void test_activation_semantic_contract(void)
 {
-    _Alignas(4) uint8_t buf[ELEMENTWISE_PLAN_SIZE + 20u];
+    TEST_ALIGNED(4) uint8_t buf[ELEMENTWISE_PLAN_SIZE + 20u];
     tigris_plan_t plan;
     const uint8_t kinds[] = {TIGRIS_OP_LEAKY_RELU, TIGRIS_OP_ELU,
                              TIGRIS_OP_LOG_SOFTMAX, TIGRIS_OP_L2_NORMALIZATION};
@@ -5275,7 +5277,7 @@ static void build_prelu_contract_plan(uint8_t *buf, int quantized)
 
 static void test_prelu_loader_contract(void)
 {
-    _Alignas(4) uint8_t buf[PRELU_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[PRELU_PLAN_SIZE];
     tigris_plan_t plan;
     for (int quantized = 0; quantized < 2; quantized++) {
         build_prelu_contract_plan(buf, quantized);
@@ -5457,7 +5459,7 @@ static tigris_error_t gru_load_resized(uint8_t *buf, uint16_t index, uint16_t di
 
 static void test_gru_loader_contract(void)
 {
-    _Alignas(16) uint8_t buf[GRU_PLAN_SIZE];
+    TEST_ALIGNED(16) uint8_t buf[GRU_PLAN_SIZE];
     tigris_plan_t plan;
     const size_t params = GRU_ATTRS_OFF + 28u, constants = GRU_ATTRS_OFF + 20u;
     const size_t weight_sizes = GRU_WEIGHTS_OFF + 8u;
@@ -5499,7 +5501,7 @@ static void test_gru_loader_contract(void)
         TEST_ASSERT_EQ(gru_load_with(buf, tensors + offsetof(tigris_tensor_t, dtype), &int32, 1u),
                        TIGRIS_ERR_BAD_OPERATOR, "Gru reads float32 data");
         /* Every Gru tensor int8 and encoded, so the plan's data is int8. */
-        _Alignas(16) uint8_t encoded[GRU_PLAN_SIZE];
+        TEST_ALIGNED(16) uint8_t encoded[GRU_PLAN_SIZE];
         memcpy(encoded, buf, sizeof(encoded));
         tigris_tensor_t *e = (tigris_tensor_t *)(encoded + tensors);
         for (uint16_t i = 0u; i < 4u; i++) {
@@ -5642,7 +5644,7 @@ static tigris_error_t lstm_load_with(uint8_t *buf, size_t offset, const void *va
 
 static void test_stateless_lstm_loader_contract(void)
 {
-    _Alignas(16) uint8_t buf[LSTM_PLAN_SIZE];
+    TEST_ALIGNED(16) uint8_t buf[LSTM_PLAN_SIZE];
     tigris_plan_t plan;
     const size_t listed = LSTM_ATTRS_OFF + 7u, params = LSTM_ATTRS_OFF + 48u;
     const size_t initial_size = LSTM_WEIGHTS_OFF + 12u * sizeof(tigris_weight_entry_t) +
@@ -5668,7 +5670,7 @@ static void test_stateless_lstm_loader_contract(void)
         /* An int8 Lstm as its contract asks: int8 weights, int32 biases, 112
          * bytes of parameters and an int16 cell, which a plan holds only as a
          * variable. Only the missing state inputs are wrong. */
-        _Alignas(16) uint8_t encoded[LSTM_S8_PLAN_SIZE];
+        TEST_ALIGNED(16) uint8_t encoded[LSTM_S8_PLAN_SIZE];
         memset(encoded, 0, sizeof(encoded));
         memcpy(encoded, buf, LSTM_PLAN_SIZE);
         ((tigris_file_header_t *)encoded)->file_size = LSTM_S8_PLAN_SIZE;
@@ -5747,7 +5749,7 @@ static uint32_t add_state_inputs(uint8_t *buf, uint32_t size, uint16_t states)
  * the states it writes, in place of the initial constants. */
 static void test_recurrent_state_inputs(void)
 {
-    _Alignas(16) uint8_t buf[LSTM_PLAN_SIZE + STATE_INPUTS_SIZE];
+    TEST_ALIGNED(16) uint8_t buf[LSTM_PLAN_SIZE + STATE_INPUTS_SIZE];
     tigris_plan_t plan;
     printf("  test_recurrent_state_inputs...\n");
     for (int time_major = 0; time_major < 2; time_major++) {
@@ -5779,7 +5781,7 @@ static void test_recurrent_state_inputs(void)
 
 static void test_prelu_tiling_contract(void)
 {
-    _Alignas(4) uint8_t buf[PRELU_PLAN_SIZE + 60u];
+    TEST_ALIGNED(4) uint8_t buf[PRELU_PLAN_SIZE + 60u];
     tigris_plan_t plan;
     for (uint8_t rank = 2; rank <= 4u; rank++) {
         build_prelu_contract_plan(buf, 0);
@@ -5835,7 +5837,7 @@ static void test_prelu_tiling_contract(void)
 
 static void test_activation_tiling_contract(void)
 {
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE];
     tigris_plan_t plan;
     const uint8_t kinds[] = {TIGRIS_OP_LEAKY_RELU, TIGRIS_OP_ELU,
                              TIGRIS_OP_LOG_SOFTMAX, TIGRIS_OP_L2_NORMALIZATION};
@@ -5872,7 +5874,7 @@ static void test_activation_tiling_contract(void)
                            "activation accepts row, sequence, and image height tiling");
         }
     }
-    _Alignas(4) uint8_t pool_buf[ELEMENTWISE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t pool_buf[ELEMENTWISE_PLAN_SIZE];
     build_semantic_plan(pool_buf, TIGRIS_OP_L2_POOL, 1);
     TEST_ASSERT_EQ(tigris_plan_load(pool_buf, SEMANTIC_PLAN_SIZE, &plan), TIGRIS_OK,
                    "float L2Pool loads");
@@ -5896,7 +5898,7 @@ static void test_activation_tiling_contract(void)
 
 static void test_resize_scale_guards(void)
 {
-    _Alignas(4) uint8_t buf[TILED_PLAN_SIZE + 4u];
+    TEST_ALIGNED(4) uint8_t buf[TILED_PLAN_SIZE + 4u];
     tigris_plan_t plan;
     build_tiled_stage_plan(buf, TIGRIS_OP_TRANSPOSE, 4);
     ((tigris_file_header_t *)buf)->file_size = sizeof(buf);
@@ -5930,7 +5932,7 @@ static void test_resize_scale_guards(void)
     TEST_ASSERT_EQ(tigris_plan_load(buf, sizeof(buf), &plan), TIGRIS_ERR_BAD_SECTION,
                    "short scales payload rejected");
 
-    _Alignas(4) uint8_t quant_buf[ELEMENTWISE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t quant_buf[ELEMENTWISE_PLAN_SIZE];
     build_elementwise_quant_plan(quant_buf, TIGRIS_OP_RESIZE_LINEAR, 1);
     tensors = (tigris_tensor_t *)(quant_buf + SEMANTIC_TENSORS_OFF + 8u);
     int32_t *dims = (int32_t *)(quant_buf + SEMANTIC_SHAPES_OFF + 8u);
@@ -5961,7 +5963,7 @@ static void test_elementwise_semantics(void)
         TIGRIS_OP_DIV, TIGRIS_OP_SQUARED_DIFFERENCE, TIGRIS_OP_MAXIMUM,
         TIGRIS_OP_MINIMUM, TIGRIS_OP_FLOOR_DIV, TIGRIS_OP_FLOOR_MOD,
     };
-    _Alignas(4) uint8_t buf[ELEMENTWISE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[ELEMENTWISE_PLAN_SIZE];
     tigris_plan_t plan;
     for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
         uint8_t inputs = i < 12u ? 1u : 2u;
@@ -6025,7 +6027,7 @@ static void test_elementwise_semantics(void)
 static void test_nonweighted_operator_semantics(void)
 {
     printf("  test_nonweighted_operator_semantics...\n");
-    _Alignas(4) uint8_t buf[SEMANTIC_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[SEMANTIC_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_op_t *op;
 
@@ -6181,7 +6183,7 @@ static void test_nonweighted_operator_semantics(void)
 static void test_convolution_semantic_guards(void)
 {
     printf("  test_convolution_semantic_guards...\n");
-    _Alignas(4) uint8_t buf[STAGED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[STAGED_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_staged_plan(buf);
@@ -6314,7 +6316,7 @@ static void build_conv_transpose_plan(uint8_t *buf)
 static void test_conv_transpose_semantic_guards(void)
 {
     printf("  test_conv_transpose_semantic_guards...\n");
-    _Alignas(4) uint8_t buf[CONVT_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[CONVT_PLAN_SIZE];
     tigris_plan_t plan;
     tigris_op_t *op;
     tigris_weight_entry_t *weight;
@@ -6587,7 +6589,7 @@ static void test_stage_stripe_contract_axes(void)
 static void test_conv_transpose_quant_channels_guard(void)
 {
     printf("  test_conv_transpose_quant_channels_guard...\n");
-    _Alignas(4) uint8_t buf[CONVTQ_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[CONVTQ_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_conv_transpose_quant_plan(buf, 3);
@@ -6849,7 +6851,7 @@ static void test_oldest_schema_validates_operators(void)
 static void test_header_flags(void)
 {
     printf("  test_header_flags...\n");
-    _Alignas(4) uint8_t buf[MINIMAL_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[MINIMAL_PLAN_SIZE];
     tigris_plan_t plan;
     static const struct {
         uint32_t version, flags;
@@ -6920,7 +6922,7 @@ static void test_streamed_input_is_banded(void)
 static void test_schemas_before_4_are_refused(void)
 {
     printf("  test_schemas_before_4_are_refused...\n");
-    _Alignas(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[TRANSPOSE_PLAN_SIZE];
     tigris_plan_t plan;
 
     build_transpose_plan(buf);
@@ -7018,7 +7020,7 @@ static void check_v12_fixture(const tigris_plan_t *plan)
 {
     enum { N = 16 };
     float x[N], y[N];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
     void *pointers[TIGRIS_MAX_TENSORS] = {NULL};
     tigris_mem_t mem;
     tigris_exec_stats_t stats;
@@ -7426,7 +7428,7 @@ static void test_constant_gather_contract(void)
 
 static void test_movement_contract(void)
 {
-    _Alignas(4) uint8_t buf[MOVEMENT_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[MOVEMENT_PLAN_SIZE];
     tigris_plan_t plan;
     for (size_t g = 0; g < sizeof(movement_goldens) / sizeof(movement_goldens[0]); g++) {
         build_movement_plan(buf, &movement_goldens[g]);
@@ -7533,7 +7535,7 @@ static void test_scalar_fixture(void)
         .dtypes = {9, 0, 0, 9}, .sizes = {1, 0, 0, 1},
         .scales = {1.0f, 1.0f, 1.0f, 1.0f}
     };
-    _Alignas(4) uint8_t buf[BOOL_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[BOOL_PLAN_SIZE];
     build_bool_plan(buf, &scalar);
     memcpy(buf + 528, "scalar", sizeof("scalar"));
     test_fixture(buf, sizeof(buf));
@@ -7541,7 +7543,7 @@ static void test_scalar_fixture(void)
 
 static void test_bool_contract(void)
 {
-    _Alignas(4) uint8_t buf[BOOL_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[BOOL_PLAN_SIZE];
     tigris_plan_t plan;
     for (size_t g = 0; g < sizeof(bool_goldens) / sizeof(bool_goldens[0]); g++) {
         const bool_golden_t *gold = &bool_goldens[g];
@@ -7807,8 +7809,8 @@ static void test_state_goldens(void)
                                               sizeof(state_goldens_cr) / sizeof(state_goldens_cr[0]),
                                               golden->output);
         TEST_ASSERT(expected != NULL, "state golden set fits this libm");
-        uint8_t *buf = aligned_alloc(64u, ((size_t)golden->plan_size + 63u) / 64u * 64u);
-        uint8_t *copy = aligned_alloc(64u, ((size_t)golden->plan_size + 63u) / 64u * 64u);
+        uint8_t *buf = test_aligned_alloc(golden->plan_size);
+        uint8_t *copy = test_aligned_alloc(golden->plan_size);
         TEST_ASSERT(buf != NULL && copy != NULL, "plan buffers");
         if (!buf || !copy) {
             free(buf);
@@ -8075,9 +8077,8 @@ static void test_if_runs_one_graph_for_both_branches(void)
     uint16_t deepest = 0u;
     for (size_t g = 0; g < sizeof(state_goldens) / sizeof(state_goldens[0]); g++) {
         const state_golden_t *golden = &state_goldens[g];
-        const size_t padded = ((size_t)golden->plan_size + 63u) / 64u * 64u;
-        uint8_t *buf = aligned_alloc(64u, padded);
-        uint8_t *copy = aligned_alloc(64u, padded);
+        uint8_t *buf = test_aligned_alloc(golden->plan_size);
+        uint8_t *copy = test_aligned_alloc(golden->plan_size);
         tigris_plan_t plan;
         memset(&plan, 0, sizeof(plan));
         TEST_ASSERT(buf != NULL && copy != NULL, "plan buffers");
@@ -8115,9 +8116,8 @@ static void test_constants_stay_in_their_weight_block(void)
     uint32_t checked = 0u;
     for (size_t g = 0; g < sizeof(state_goldens) / sizeof(state_goldens[0]); g++) {
         const state_golden_t *golden = &state_goldens[g];
-        const size_t padded = ((size_t)golden->plan_size + 63u) / 64u * 64u;
-        uint8_t *buf = aligned_alloc(64u, padded);
-        uint8_t *copy = aligned_alloc(64u, padded);
+        uint8_t *buf = test_aligned_alloc(golden->plan_size);
+        uint8_t *copy = test_aligned_alloc(golden->plan_size);
         tigris_plan_t plan;
         memset(&plan, 0, sizeof(plan));
         TEST_ASSERT(buf != NULL && copy != NULL, "plan buffers");
@@ -8162,9 +8162,8 @@ static void test_constants_do_not_overlap_in_their_weight_block(void)
     uint32_t checked = 0u;
     for (size_t g = 0; g < sizeof(state_goldens) / sizeof(state_goldens[0]); g++) {
         const state_golden_t *golden = &state_goldens[g];
-        const size_t padded = ((size_t)golden->plan_size + 63u) / 64u * 64u;
-        uint8_t *buf = aligned_alloc(64u, padded);
-        uint8_t *copy = aligned_alloc(64u, padded);
+        uint8_t *buf = test_aligned_alloc(golden->plan_size);
+        uint8_t *copy = test_aligned_alloc(golden->plan_size);
         tigris_plan_t plan;
         memset(&plan, 0, sizeof(plan));
         TEST_ASSERT(buf != NULL && copy != NULL, "plan buffers");
@@ -8242,7 +8241,7 @@ static void build_blocked_plan(uint8_t *buf)
 static void test_weights_start_on_words(void)
 {
     printf("  test_weights_start_on_words...\n");
-    _Alignas(4) uint8_t buf[STAGED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[STAGED_PLAN_SIZE];
     tigris_plan_t plan;
     for (uint32_t offset = 4u; offset <= 8u; offset++) {
         memset(buf, 0, sizeof(buf));
@@ -8256,7 +8255,7 @@ static void test_weights_start_on_words(void)
 static void test_weight_ranges_overlap_only_across_blocks(void)
 {
     printf("  test_weight_ranges_overlap_only_across_blocks...\n");
-    _Alignas(4) uint8_t buf[BLOCKED_PLAN_SIZE];
+    TEST_ALIGNED(4) uint8_t buf[BLOCKED_PLAN_SIZE];
     tigris_weight_entry_t *weights = (tigris_weight_entry_t *)(buf + STAGED_WEIGHTS_OFF);
     tigris_plan_t plan;
 

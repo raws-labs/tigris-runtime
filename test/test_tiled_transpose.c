@@ -94,7 +94,7 @@ static tigris_exec_error_t run_case(
     transpose_fixture_t *fx, uint8_t *fast, uint32_t fast_size,
     const float *input, float *output, uint16_t *tiled)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[SLOW_SIZE];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(2, 1, 1, 0, 0, 0)];
     return run_fixture(&fx->plan, tigris_dispatch_kernel, NULL, fast, fast_size,
                        slow, sizeof(slow), workspace, sizeof(workspace),
@@ -172,10 +172,10 @@ static void check_band_invariance(int32_t rows, int32_t cols,
     uint16_t whole_tiled = 0;
     uint16_t banded_tiled = 0;
 
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t big[WHOLE_FAST_SIZE];
     /* A slice holds TEST_SHORT x band floats on each side, so 1024 bytes
      * leaves room for a band well short of the full extent. */
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
 
     TEST_ASSERT_EQ(
         run_case(&whole, big, sizeof(big), input, whole_out, &whole_tiled),
@@ -217,7 +217,7 @@ static void check_band_orientation(int32_t rows, int32_t cols)
     for (int i = 0; i < TEST_ELEMENTS; i++)
         input[i] = (float)i * 0.25f - 48.0f;
 
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
     float expected[TEST_ELEMENTS];
     uint16_t tiled = 0;
     transpose_fixture_t fx;
@@ -264,7 +264,7 @@ static void check_fixed_axis_permutation(void)
     float out[TEST_ELEMENTS];
     uint16_t tiled = 0;
 
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t small[1024];
     TEST_ASSERT_EQ(
         run_case(&fx, small, sizeof(small), input, out, &tiled),
         TIGRIS_EXEC_OK, "fixed-axis permutation executes");

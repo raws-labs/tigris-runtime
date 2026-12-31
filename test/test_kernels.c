@@ -51,7 +51,7 @@ typedef struct {
     int32_t shapes[16];
     uint16_t indices[4];
     tigris_weight_entry_t weights[2];
-    _Alignas(4) uint8_t blob[32 * sizeof(float)];
+    TEST_ALIGNED(4) uint8_t blob[32 * sizeof(float)];
     tigris_file_header_t header;
     tigris_plan_t plan;
     tigris_op_t op;
@@ -263,9 +263,9 @@ static void test_conv_transpose_tile_2d(void)
     for (int s8 = 0; s8 < 2; s8++) {
         const size_t elem = s8 ? 1u : sizeof(float);
         const uint8_t *in = s8 ? (const uint8_t *)X8 : (const uint8_t *)X;
-        _Alignas(4) uint8_t whole[64 * sizeof(float)];
-        _Alignas(4) uint8_t tile_in[6 * sizeof(float)];
-        _Alignas(4) uint8_t tile_out[8 * sizeof(float)];
+        TEST_ALIGNED(4) uint8_t whole[64 * sizeof(float)];
+        TEST_ALIGNED(4) uint8_t tile_in[6 * sizeof(float)];
+        TEST_ALIGNED(4) uint8_t tile_out[8 * sizeof(float)];
         one_op_f32_t t;
         conv_transpose_op(&t, &c, s8);
         memset(whole, 0, sizeof(whole));
@@ -842,7 +842,7 @@ static void test_resize_reference_goldens(void)
         tigris_mem_t mem = {0};
         tigris_quant_param_t quant = {0};
         uint16_t indices[] = {0, 1};
-        _Alignas(4) uint8_t output[4096], band[2048];
+        TEST_ALIGNED(4) uint8_t output[4096], band[2048];
         void *pointers[] = {(void *)gold->input, output};
         uint32_t element = gold->dtype == 3 ? 1u : 4u;
         header.num_tensors = 2;
@@ -1011,7 +1011,7 @@ static void test_gru(void)
     }
     uint16_t indices[6] = {0, 1, 2, 3, 0, 4};
 
-    _Alignas(4) uint8_t blob[sizeof(w) + sizeof(r) + sizeof(b) + sizeof(h0)];
+    TEST_ALIGNED(4) uint8_t blob[sizeof(w) + sizeof(r) + sizeof(b) + sizeof(h0)];
     tigris_weight_entry_t weights[4];
     memset(weights, 0, sizeof(weights));
     uint32_t at = 0;
@@ -1020,7 +1020,7 @@ static void test_gru(void)
         weights[k].offset = at; weights[k].size_bytes = (uint32_t)counts[k + 1];
         at += (uint32_t)counts[k + 1];
     }
-    _Alignas(4) uint8_t attr_data[16] = {0, 0, 1, 0, 2, 0, 3, 0};
+    TEST_ALIGNED(4) uint8_t attr_data[16] = {0, 0, 1, 0, 2, 0, 3, 0};
     tigris_op_attribute_t attrs[2] = {{0, TIGRIS_OP_ATTR_CONSTANTS, 8, 0},
                                       {0, TIGRIS_OP_ATTR_GRU, 8, 8}};
 
@@ -1187,7 +1187,7 @@ static void test_lstm_without_state(void)
     }
     uint16_t indices[7] = {0, 1, 2, 3, 0, 4, 5};
 
-    _Alignas(4) uint8_t blob[sizeof(w_in) + sizeof(w_rec) + sizeof(bias) + sizeof(h0) + sizeof(c0)];
+    TEST_ALIGNED(4) uint8_t blob[sizeof(w_in) + sizeof(w_rec) + sizeof(bias) + sizeof(h0) + sizeof(c0)];
     tigris_weight_entry_t weights[14];
     memset(weights, 0, sizeof(weights));
     uint32_t at = 0;
@@ -1197,7 +1197,7 @@ static void test_lstm_without_state(void)
         weights[k].offset = at; weights[k].size_bytes = (uint32_t)counts[source];
         at += (uint32_t)counts[source];
     }
-    _Alignas(4) uint8_t attr_data[36];
+    TEST_ALIGNED(4) uint8_t attr_data[36];
     for (uint16_t k = 0; k < 14u; k++)
         memcpy(attr_data + 2u * k, &k, 2u);
     const float no_clip = 0.0f;
@@ -1589,7 +1589,7 @@ static void test_constant_binary_f32(void)
     init_const_binary_fixture(
         &fx, TIGRIS_OP_ADD, &scalar, (uint32_t)sizeof(scalar));
     TEST_ASSERT(((uintptr_t)tigris_op_weight(&fx.plan, &fx.op) %
-                 _Alignof(float)) != 0,
+                 __alignof__(float)) != 0,
                 "constant fixture is deliberately unaligned");
     TEST_ASSERT(tigris_dispatch_kernel(
                     &fx.plan, &fx.op, 0, &fx.mem, NULL) == 0,

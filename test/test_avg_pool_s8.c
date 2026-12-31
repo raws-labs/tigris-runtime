@@ -127,8 +127,8 @@ static tigris_exec_error_t run_executor(
     uint32_t fast_size, tigris_exec_stats_t *stats)
 {
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[NORMAL_FAST_SIZE];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[TEST_SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[NORMAL_FAST_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[TEST_SLOW_SIZE];
     tigris_mem_t mem;
 
     if (tigris_mem_init(&mem, ptrs, 2, fast, fast_size,

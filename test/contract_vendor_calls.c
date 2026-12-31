@@ -217,6 +217,11 @@ static void note_quant(const int32_t *multiplier, int32_t channels);
     X(void, ESP_NN_VARIANT(esp_nn_set_depthwise_conv_scratch_buf),             \
       (const void *buf), (buf), , (void)0)
 
+/* Stops the build when a and b differ in type. */
+#define SAME_TYPE_ASSERT(name, a, b)                                           \
+    typedef char name[__builtin_types_compatible_p(__typeof__(a),              \
+                                                   __typeof__(b)) ? 1 : -1]
+
 /* Defines the counter and the wrapper, and checks that the parameters match
  * the vendor's own declaration of the symbol. The outer macro expands
  * ESP_NN_VARIANT before the inner one pastes the name. */
@@ -225,9 +230,7 @@ static void note_quant(const int32_t *multiplier, int32_t channels);
     static unsigned long count_##sym;                                          \
     ret __real_##sym params;                                                   \
     ret __wrap_##sym params;                                                   \
-    _Static_assert(__builtin_types_compatible_p(__typeof__(sym),               \
-                                                __typeof__(__real_##sym)),     \
-                   #sym " does not match its vendor declaration");             \
+    SAME_TYPE_ASSERT(sym##_matches_its_vendor_declaration, sym, __real_##sym); \
     ret __wrap_##sym params                                                    \
     {                                                                          \
         ++count_##sym;                                                         \
@@ -315,9 +318,8 @@ int __real_tigris_dispatch_kernel_s8(const tigris_plan_t *plan, const tigris_op_
                                      uint16_t op_index, tigris_mem_t *mem, void *user_ctx);
 int __wrap_tigris_dispatch_kernel_s8(const tigris_plan_t *plan, const tigris_op_t *op,
                                      uint16_t op_index, tigris_mem_t *mem, void *user_ctx);
-_Static_assert(__builtin_types_compatible_p(__typeof__(tigris_dispatch_kernel_s8),
-                                            __typeof__(__real_tigris_dispatch_kernel_s8)),
-               "tigris_dispatch_kernel_s8 does not match its declaration");
+SAME_TYPE_ASSERT(tigris_dispatch_kernel_s8_matches_its_declaration,
+                 tigris_dispatch_kernel_s8, __real_tigris_dispatch_kernel_s8);
 
 int __wrap_tigris_dispatch_kernel_s8(const tigris_plan_t *plan, const tigris_op_t *op,
                                      uint16_t op_index, tigris_mem_t *mem, void *user_ctx)
@@ -334,9 +336,8 @@ int __real_tigris_accel_try_s8_ref(tigris_accel_backend_t backend, const tigris_
 int __wrap_tigris_accel_try_s8_ref(tigris_accel_backend_t backend, const tigris_plan_t *plan,
                                     const tigris_op_t *op, uint16_t op_index, tigris_mem_t *mem,
                                     void *user_ctx, int *handled);
-_Static_assert(__builtin_types_compatible_p(__typeof__(tigris_accel_try_s8_ref),
-                                            __typeof__(__real_tigris_accel_try_s8_ref)),
-               "tigris_accel_try_s8_ref does not match its declaration");
+SAME_TYPE_ASSERT(tigris_accel_try_s8_ref_matches_its_declaration,
+                 tigris_accel_try_s8_ref, __real_tigris_accel_try_s8_ref);
 
 int __wrap_tigris_accel_try_s8_ref(tigris_accel_backend_t backend, const tigris_plan_t *plan,
                                     const tigris_op_t *op, uint16_t op_index, tigris_mem_t *mem,

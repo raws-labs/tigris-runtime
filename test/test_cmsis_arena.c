@@ -324,10 +324,10 @@ arm_cmsis_nn_status arm_vector_sum_s8(int32_t *vector_sum_buf, const int32_t vec
 #define BIAS_OFF 256u
 
 static int32_t quant_data[TIGRIS_QUANT_PAGE_ELEMS + 64u];
-static _Alignas(16) uint8_t weight_blob[512];
-static _Alignas(TIGRIS_TENSOR_ALIGN) int8_t input_buf[512];
-static _Alignas(TIGRIS_TENSOR_ALIGN) int8_t output_buf[512];
-static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast_arena[2048];
+static TEST_ALIGNED(16) uint8_t weight_blob[512];
+static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) int8_t input_buf[512];
+static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) int8_t output_buf[512];
+static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast_arena[2048];
 
 typedef struct {
     tigris_file_header_t header;
@@ -633,8 +633,8 @@ static void test_queries_and_prepare(void)
     TEST_ASSERT(tigris_cmsis_nn_fast_arena_required(&fx.plan) == 192,
                 "total preserves aligned core capacity plus all workspace");
 
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[192];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[192];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
     void *ptrs[2];
     tigris_mem_t mem;
     TEST_ASSERT(tigris_mem_init(
@@ -674,7 +674,7 @@ static void test_scratch_in_slow_memory(void)
     tigris_stage_t stage;
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     build_fixture(&fx);
     attach_quant(&fx, 0, 0, 4);
     attach_weights(&fx);

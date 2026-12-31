@@ -144,7 +144,7 @@ static void *run_golden(void *arg)
 {
     golden_job_t *job = arg;
     const state_golden_t *golden = job->golden;
-    uint8_t *buf = aligned_alloc(64u, ((size_t)golden->plan_size + 63u) / 64u * 64u);
+    uint8_t *buf = test_aligned_alloc(golden->plan_size);
     uint8_t *out = malloc(golden->output_bytes);
     void *state = NULL;
     tigris_plan_t plan;

@@ -34,8 +34,8 @@ static void test_mem_init(void)
     tigris_mem_t mem;
     void *ptrs[4];
     /* Use aligned buffers so initial offset is 0 */
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
 
     tigris_mem_error_t err = tigris_mem_init(&mem, ptrs, 4, fast, 256, slow, 256);
     TEST_ASSERT_EQ(err, TIGRIS_MEM_OK, "init ok");
@@ -52,7 +52,7 @@ static void test_mem_init_null(void)
     printf("  test_mem_init_null...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t buf[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t buf[64];
 
     TEST_ASSERT_EQ(tigris_mem_init(NULL, ptrs, 2, buf, 64, buf, 64),
                    TIGRIS_MEM_ERR_NULL, "null mem");
@@ -73,8 +73,8 @@ static void test_mem_init_unalignable_buffer(void)
     printf("  test_mem_init_unalignable_buffer...\n");
     tigris_mem_t mem;
     void *ptrs[1];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[TIGRIS_TENSOR_ALIGN + 1];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[TIGRIS_TENSOR_ALIGN + 1];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[TIGRIS_TENSOR_ALIGN + 1];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[TIGRIS_TENSOR_ALIGN + 1];
 
 #if TIGRIS_TENSOR_ALIGN > 1
     TEST_ASSERT_EQ(
@@ -115,8 +115,8 @@ static void test_mem_alloc_fast(void)
     printf("  test_mem_alloc_fast...\n");
     tigris_mem_t mem;
     void *ptrs[4];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     tigris_mem_init(&mem, ptrs, 4, fast, 256, slow, 256);
 
     tigris_mem_error_t err = tigris_mem_alloc_fast(&mem, 0, 64);
@@ -135,8 +135,8 @@ static void test_mem_alloc_fast_oom(void)
     printf("  test_mem_alloc_fast_oom...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
     tigris_mem_init(&mem, ptrs, 2, fast, 64, slow, 64);
 
     TEST_ASSERT_EQ(tigris_mem_alloc_fast(&mem, 0, 65), TIGRIS_MEM_ERR_OOM, "oom");
@@ -147,8 +147,8 @@ static void test_mem_alloc_slow(void)
     printf("  test_mem_alloc_slow...\n");
     tigris_mem_t mem;
     void *ptrs[4];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     tigris_mem_init(&mem, ptrs, 4, fast, 256, slow, 256);
 
     tigris_mem_error_t err = tigris_mem_alloc_slow(&mem, 2, 100);
@@ -162,8 +162,8 @@ static void test_mem_alloc_slow_oom(void)
     printf("  test_mem_alloc_slow_oom...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
     tigris_mem_init(&mem, ptrs, 2, fast, 64, slow, 64);
 
     TEST_ASSERT_EQ(tigris_mem_alloc_slow(&mem, 0, 65), TIGRIS_MEM_ERR_OOM, "oom");
@@ -174,8 +174,8 @@ static void test_mem_alloc_alignment_overflow(void)
     printf("  test_mem_alloc_alignment_overflow...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
     tigris_mem_init(&mem, ptrs, 2, fast, sizeof(fast), slow, sizeof(slow));
 
     TEST_ASSERT_EQ(tigris_mem_alloc_fast(&mem, 0, UINT32_MAX),
@@ -194,8 +194,8 @@ static void test_mem_bad_index(void)
     printf("  test_mem_bad_index...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
     tigris_mem_init(&mem, ptrs, 2, fast, 64, slow, 64);
 
     TEST_ASSERT_EQ(tigris_mem_alloc_fast(&mem, 2, 8), TIGRIS_MEM_ERR_BAD_INDEX,
@@ -213,8 +213,8 @@ static void test_mem_reset(void)
     printf("  test_mem_reset...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[128];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[128];
     tigris_mem_init(&mem, ptrs, 2, fast, 128, slow, 128);
 
     tigris_mem_alloc_fast(&mem, 0, 64);
@@ -230,8 +230,8 @@ static void test_mem_load(void)
     printf("  test_mem_load...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     tigris_mem_init(&mem, ptrs, 2, fast, 256, slow, 256);
 
     /* Alloc in slow and write test data */
@@ -258,8 +258,8 @@ static void test_mem_load_not_set(void)
     printf("  test_mem_load_not_set...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[64];
     tigris_mem_init(&mem, ptrs, 2, fast, 64, slow, 64);
 
     TEST_ASSERT_EQ(tigris_mem_load(&mem, 0, 16), TIGRIS_MEM_ERR_NOT_SET,
@@ -271,8 +271,8 @@ static void test_mem_spill(void)
     printf("  test_mem_spill...\n");
     tigris_mem_t mem;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     tigris_mem_init(&mem, ptrs, 2, fast, 256, slow, 256);
 
     /* Alloc in fast and write test data */
@@ -299,8 +299,8 @@ static void test_mem_alignment(void)
     printf("  test_mem_alignment...\n");
     tigris_mem_t mem;
     void *ptrs[4];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     tigris_mem_init(&mem, ptrs, 4, fast, 256, slow, 256);
 
     /* Alloc odd sizes - pointers should be TIGRIS_TENSOR_ALIGN-byte aligned */
@@ -391,7 +391,7 @@ static void test_exec_workspace_contract(void)
                    "workspace query matches public type");
     TEST_ASSERT(sizeof(workspace) == TIGRIS_EXECUTOR_WORKSPACE_BYTES,
                 "workspace has configured byte size");
-    TEST_ASSERT(((uintptr_t)&workspace % _Alignof(void *)) == 0,
+    TEST_ASSERT(((uintptr_t)&workspace % __alignof__(void *)) == 0,
                 "workspace is pointer aligned");
     TEST_ASSERT_EQ(tigris_executor_workspace_required(NULL), 0,
                    "null plan has no workspace requirement");
@@ -1788,8 +1788,8 @@ static void test_exec_padding_range(void)
             const uint16_t model_output = chained ? 2 : 1;
             tigris_plan_t plan = {0};
             void *ptrs[3];
-            _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[1048576];
-            _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[1024];
+            TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t fast[1048576];
+            TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[1024];
             uint8_t workspace[
                 TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 2, 1, 0)];
             tigris_mem_t mem;
@@ -1885,7 +1885,7 @@ typedef struct {
     int32_t shapes[12];
     uint16_t indices[PLAN_FIXTURE_POOL(2)];
     tigris_weight_entry_t weight_entries[2];
-    _Alignas(float) uint8_t weight_blob[6 * sizeof(float)];
+    TEST_ALIGNED(__alignof__(float)) uint8_t weight_blob[6 * sizeof(float)];
     char strings[1];
     tigris_plan_t plan;
 } padding_fixture_t;
@@ -2003,8 +2003,8 @@ static tigris_exec_error_t run_padding_plan(
     float *output, padding_observe_ctx_t *observe, tigris_exec_stats_t *stats)
 {
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[NORMAL_FAST_SIZE];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[SLOW_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[NORMAL_FAST_SIZE];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[SLOW_SIZE];
     tigris_mem_t mem;
     uint32_t fast_size = mode == RUN_NORMAL
         ? NORMAL_FAST_SIZE : TILED_FAST_SIZE;
@@ -2141,8 +2141,8 @@ static void run_height_tiling_contract_case(
     const float one = 1.0f;
     tigris_plan_t plan;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[2048];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[2048];
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(2, 1, 1, 0, 0, 0)];
@@ -2228,8 +2228,8 @@ static tigris_exec_error_t run_band_fixture(
     uint32_t fast_size, tigris_exec_stats_t *stats)
 {
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[8192];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[8192];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 2, 1, 0, 0, 0)];
     tigris_mem_t mem;
     uint16_t n_in = fx->stage.inputs_count;
@@ -2414,8 +2414,8 @@ static void test_exec_stripe_output_needs_slow_room(void)
     const int32_t shapes[] = {1, 8, 8, 4, 1, 8, 8, 4};
     tigris_plan_t plan;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(2, 1, 1, 0, 0, 0)];
@@ -2481,8 +2481,8 @@ static void run_convtranspose_tiling_case(
     };
     tigris_plan_t plan;
     void *ptrs[2];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[2048];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[2048];
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(2, 1, 1, 0, 0, 0)];
@@ -2590,8 +2590,8 @@ static void test_exec_mixed_conv_convtranspose_not_tiled(void)
     };
     tigris_plan_t plan;
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[2048];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[4096];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[2048];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[4096];
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 0, 0, 0)];
@@ -2797,7 +2797,7 @@ static void run_chain_residual_rows(uint8_t binary_op, int s8,
     tigris_kernel_fn dispatch = s8 ? tigris_dispatch_kernel_s8 : tigris_dispatch_kernel;
     for (unsigned mode = 0; mode < 3; mode++) {
         void *ptrs[NT];
-        _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[16384], slow[8192];
+        TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[16384], slow[8192];
         tigris_mem_t mem;
         header.num_stages = mode == 0 ? 1 : NS;
         plan.stages = mode == 0 ? &full_stage : stages;
@@ -2883,8 +2883,8 @@ static void test_exec_chained_convtranspose_fails_closed(void)
     };
     tigris_plan_t plan;
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[2048];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[2048];
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(5, 2, 3, 2, 2, 0)];
@@ -3067,8 +3067,8 @@ static void test_exec_compaction_preserves_data(void)
     printf("  test_exec_compaction_preserves_data...\n");
     compaction_plan_t cp;
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[96];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[128];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[96];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[128];
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 0, 0, 0)];
@@ -3174,8 +3174,8 @@ static tigris_exec_error_t run_banded(
     tigris_exec_stats_t *stats)
 {
     static const int32_t shapes[] = {1, OVERWRITE_ROWS, 8, 1, OVERWRITE_KEPT / 4};
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[4096];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[4096];
     static uint8_t workspace[8192];
     tigris_file_header_t header;
     tigris_tensor_t tensors[5];
@@ -3446,8 +3446,8 @@ static void test_exec_chain_stores_an_output_ahead_of_a_window(void)
     printf("  test_exec_chain_stores_an_output_ahead_of_a_window...\n");
     enum { LONG = 16 * 8, SHORT = 14 * 6 };
     static const int32_t shapes[] = {1, 16, 8, 1, 1, 14, 6, 1};
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[4096];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t fast[4096];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[4096];
     static uint8_t workspace[8192];
     float outputs[2][LONG + SHORT];
     for (int32_t tile_h = 0; tile_h <= 14; tile_h++) {
@@ -3523,8 +3523,8 @@ static void test_exec_compact_slow_align(void)
     printf("  test_exec_compact_slow_align...\n");
     compaction_plan_t cp;
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[96];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow_storage[4u + 3u * TIGRIS_TENSOR_ALIGN + 128u];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[96];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow_storage[4u + 3u * TIGRIS_TENSOR_ALIGN + 128u];
     uint8_t *slow = slow_storage + 4;
     const uint32_t slow_size = ALIGN_UP(4u) - 4u + 2u * ALIGN_UP(32u) + ALIGN_UP(48u);
     tigris_mem_t mem;
@@ -3618,8 +3618,8 @@ static int reshape_passes_buffer_through(
     const uint16_t indices[] = {0, 1, 1, 2, 0, 1, 0, 2};
     tigris_plan_t plan;
     void *ptrs[3];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     tigris_mem_t mem;
     uint8_t workspace[
         TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 0, 0, 0)];
@@ -3854,8 +3854,8 @@ static tigris_exec_error_t run_reshape_group(
     uint16_t at = 0;
     tigris_plan_t plan;
     void *ptrs[GROUP_TENSORS];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
     tigris_mem_t mem;
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(
         GROUP_TENSORS, 1, GROUP_MAX_OUTPUTS, 0, 0, 0)];
@@ -4064,9 +4064,9 @@ static const uint8_t broadcast_add_golden[] = {
 
 static void test_exec_dispatch_counts_aligned_tensors(void)
 {
-    static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
-    static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
-    static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t workspace[16384];
+    static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[256];
+    static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
+    static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t workspace[16384];
     uint8_t *buf = (uint8_t *)malloc(sizeof(broadcast_add_plan));
     TEST_ASSERT(buf != NULL, "allocate plan copy");
     if (!buf) return;
@@ -4208,8 +4208,8 @@ static int in_pool(const void *p, const uint8_t *base, uint32_t size)
 /* Where tigris_input_write places an input: fast exactly when the plan reads its inputs in place. */
 static int input_lands_in_fast(io_plan_t *fx)
 {
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
     uint8_t data[128];
     void *ptrs[3];
     tigris_mem_t mem;
@@ -4268,8 +4268,8 @@ static void test_exec_input_write_out_of_memory(void)
 {
     printf("  test_exec_input_write_out_of_memory...\n");
     io_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t small[64];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t roomy[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t small[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t roomy[512];
     uint8_t data[128];
     void *ptrs[3];
     tigris_mem_t mem;
@@ -4310,9 +4310,9 @@ static void test_exec_input_alloc(void)
 {
     printf("  test_exec_input_alloc...\n");
     io_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t small[64];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t small[64];
     void *ptrs[3];
     tigris_mem_t mem;
 
@@ -4352,8 +4352,8 @@ static void test_exec_fast_requirement_checked_up_front(void)
 {
     printf("  test_exec_fast_requirement_checked_up_front...\n");
     io_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[IO_PEAK];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[IO_PEAK];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
     uint8_t data[128];
     void *ptrs[3];
     tigris_mem_t mem;
@@ -4426,8 +4426,8 @@ static tigris_exec_error_t run_recordless_stage(uint8_t version, tigris_exec_sta
     tigris_stage_t stage;
     tigris_plan_t plan;
     void *ptrs[4];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t fast[768];
-    _Alignas(TIGRIS_TENSOR_ALIGN) static uint8_t slow[2048];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t fast[768];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) static uint8_t slow[2048];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(4, 2, 2, 0, 0, 0)];
     tigris_mem_t mem;
 
@@ -4532,9 +4532,9 @@ static void test_exec_io_in_fast_run(void)
 {
     printf("  test_exec_io_in_fast_run...\n");
     io_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[IO_PEAK];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t roomy[512];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[IO_PEAK];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t roomy[512];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[512];
     uint8_t data[128];
     uint8_t copied[128];
     uint8_t in_place[128];
@@ -4885,8 +4885,8 @@ static tigris_exec_error_t run_line(tigris_kernel_fn kernel, void *ctx, tigris_b
     plan.model_outputs = &indices[STAGES];
 
     void *ptrs[STAGES + 1];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(STAGES + 1, 1, 1, 0, 0, 0)];
     tigris_mem_t mem;
     TEST_ASSERT_EQ(tigris_mem_init(&mem, ptrs, STAGES + 1, fast, sizeof(fast), slow, slow_size),
@@ -4944,8 +4944,8 @@ static void test_exec_placement_tight_pair(void)
     static const uint32_t sizes[6] = {32u, 128u, 128u, 128u, 128u, 32u};
     static const uint8_t reads[5][3] = {{1, 0, 0}, {1, 1, 0}, {1, 2, 0}, {1, 3, 0}, {1, 4, 0}};
     place_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(6, 1, 1, 0, 0, 0)];
     uint8_t input[32], expected[32], output[32];
     void *ptrs[6];
@@ -5002,7 +5002,7 @@ static void test_exec_placement_falls_back_to_compaction(void)
     static const uint32_t sizes[6] = {64u, 32u, 64u, 32u, 96u, 64u};
     static const uint8_t reads[5][3] = {{1, 0, 0}, {2, 0, 1}, {1, 2, 0}, {2, 1, 3}, {1, 4, 0}};
     place_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(6, 1, 1, 0, 0, 0)];
     uint8_t input[64], expected[64], output[64];
     void *ptrs[6];
@@ -5041,8 +5041,8 @@ static void test_exec_placement_duplicate_entries(void)
     static const uint32_t sizes[4] = {32u, 128u, 128u, 32u};
     static const uint8_t reads[3][3] = {{1, 0, 0}, {1, 1, 0}, {1, 2, 0}};
     place_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(4, 2, 1, 0, 0, 0)];
     uint8_t input[32], expected[32];
     void *ptrs[4];
@@ -5089,8 +5089,8 @@ static void test_exec_placement_resident_input_past_window(void)
     static const uint32_t sizes[3] = {64u, 32u, 32u};
     static const uint8_t reads[2][3] = {{1, 0, 0}, {1, 1, 0}};
     place_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[256];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(3, 1, 1, 0, 0, 0)];
     uint8_t input[64], expected[32], output[32];
     void *ptrs[3];
@@ -5128,8 +5128,8 @@ static void test_exec_placement_read_before_write(void)
     static const uint32_t sizes[6] = {32u, 32u, 32u, 128u, 32u, 128u};
     static const uint8_t reads[5][3] = {{2, 0, 2}, {2, 1, 1}, {1, 1, 0}, {1, 3, 0}, {1, 3, 0}};
     place_plan_t fx;
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
-    _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+    TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[1024];
     uint8_t workspace[TIGRIS_EXECUTOR_WORKSPACE_BYTES_FOR_LIMITS(6, 1, 1, 0, 0, 0)];
     void *ptrs[6];
     tigris_mem_t mem;

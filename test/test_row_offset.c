@@ -187,7 +187,7 @@ static void run_row_case(const row_case_t *rc)
 
     /* Weights then bias; int8 filters carry an int32 bias right behind them. */
     tigris_weight_entry_t weights[2];
-    _Alignas(4) uint8_t weight_blob[16 * sizeof(float)];
+    TEST_ALIGNED(4) uint8_t weight_blob[16 * sizeof(float)];
     if (rc->weights) {
         uint32_t nw = (uint32_t)(KH * KW * c);
         memset(weights, 0, sizeof(weights));
@@ -211,7 +211,7 @@ static void run_row_case(const row_case_t *rc)
         plan.weight_blob = weight_blob;
     }
 
-    _Alignas(4) uint8_t inputs[2][IH * IW * 2 * sizeof(float)];
+    TEST_ALIGNED(4) uint8_t inputs[2][IH * IW * 2 * sizeof(float)];
     for (int j = 0; j < rc->n_in; j++) {
         const int32_t *pattern = j == 0 ? rc->a : rc->b;
         for (uint32_t i = 0; i < in_elems; i++) {
@@ -220,8 +220,8 @@ static void run_row_case(const row_case_t *rc)
         }
     }
 
-    _Alignas(4) uint8_t full_out[IH * IW * sizeof(float)];
-    _Alignas(4) uint8_t tiled_out[IH * IW * sizeof(float)];
+    TEST_ALIGNED(4) uint8_t full_out[IH * IW * sizeof(float)];
+    TEST_ALIGNED(4) uint8_t tiled_out[IH * IW * sizeof(float)];
     tigris_kernel_fn kernel = s8 ? tigris_dispatch_kernel_s8 : tigris_dispatch_kernel;
     void *ptrs[3];
     tigris_mem_t mem;

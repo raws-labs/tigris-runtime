@@ -55,6 +55,18 @@ static int tests_failed;
 #define ARENA_BYTES(size) \
     (((uint32_t)(size) + TIGRIS_TENSOR_ALIGN - 1u) / TIGRIS_TENSOR_ALIGN * TIGRIS_TENSOR_ALIGN)
 
+/* Aligns an object to n bytes; it precedes the type. */
+#define TEST_ALIGNED(n) __attribute__((aligned(n)))
+
+#if defined(_POSIX_C_SOURCE)
+/* Exactly size bytes at a 64-byte boundary, or NULL; release with free(). */
+static inline void *test_aligned_alloc(size_t size)
+{
+    void *data = NULL;
+    return posix_memalign(&data, 64u, size) == 0 ? data : NULL;
+}
+#endif
+
 /* Prints the summary line and returns the process exit code. */
 static inline int test_report(void)
 {

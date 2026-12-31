@@ -38,10 +38,10 @@ static const selection_case_t cases[] = {
     CASE(abs_f32, 0),
 };
 
-static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t plan_copy[1024];
-static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
-static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t slow[4096];
-static _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t workspace[16384];
+static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t plan_copy[1024];
+static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t fast[1024];
+static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t slow[4096];
+static TEST_ALIGNED(TIGRIS_TENSOR_ALIGN) uint8_t workspace[16384];
 static uint8_t output[1024];
 
 static void run_case(const selection_case_t *c)

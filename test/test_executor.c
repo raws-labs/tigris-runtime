@@ -2137,6 +2137,8 @@ static void run_height_tiling_contract_case(
         1, 8, 8, rank == 3 ? 0 : 4,
         output_shape[0], output_shape[1], output_shape[2], output_shape[3],
     };
+    const tigris_weight_entry_t weight = {0, 0, sizeof(float)};     /* one value, for the Add */
+    const float one = 1.0f;
     tigris_plan_t plan;
     void *ptrs[2];
     _Alignas(TIGRIS_TENSOR_ALIGN) uint8_t fast[128];
@@ -2152,6 +2154,7 @@ static void run_height_tiling_contract_case(
 
     header.version = TIGRIS_SCHEMA_VERSION_V9;
     header.num_tile_plans = 1;
+    header.num_weights = 1;
 
     tensors[0].size_bytes = rank == 3 ? 1u * 8u * 8u : 1u * 8u * 8u * 4u;
     tensors[0].shape_off = 0;
@@ -2178,6 +2181,8 @@ static void run_height_tiling_contract_case(
     tile_plan.original_height = 8;
 
     plan.tile_plans = &tile_plan;
+    plan.weight_entries = &weight;
+    plan.weight_blob = (const uint8_t *)&one;
 
     TEST_ASSERT_EQ(
         tigris_mem_init(
@@ -3124,7 +3129,9 @@ static void test_exec_compaction_preserves_data(void)
         TEST_ASSERT_EQ(slow[i], 0xa5, "slow arena canary");
 }
 
-typedef enum { OVERWRITE_CHAIN, OVERWRITE_STRIPE, OVERWRITE_WHOLE, OVERWRITE_OPERATORS } overwrite_unit_t;
+typedef enum {
+    OVERWRITE_CHAIN, OVERWRITE_STRIPE, OVERWRITE_WHOLE, OVERWRITE_OPERATORS, OVERWRITE_CONSTANT
+} overwrite_unit_t;
 
 enum {
     OVERWRITE_ROWS = 16,
@@ -3155,7 +3162,8 @@ static int supply_rows(void *ctx, int32_t first_row, int32_t rows, void *dst)
 }
 
 /* Two 3x3 max pools, t0 -> t1 -> t2, as a chain or as two stages that run
- * whole, or a pool and a Relu in one stage, banded or whole. Tensors 3 and 4
+ * whole, or a pool and a Relu in one stage, banded or whole, or a pool and an
+ * Add of one value per row in one stage that runs whole. Tensors 3 and 4
  * are model inputs and outputs, which the run keeps in slow memory. They and
  * t0 lie at offsets `at` in a pool of slow_size bytes, or t0 in `outside`
  * where that is given, or nowhere with TIGRIS_FLAG_STREAM_INPUT, which takes
@@ -3178,7 +3186,7 @@ static tigris_exec_error_t run_banded(
     tigris_plan_t plan;
     tigris_mem_t mem;
     void *ptrs[5];
-    const int one_stage = unit == OVERWRITE_STRIPE || unit == OVERWRITE_OPERATORS;
+    const int one_stage = unit == OVERWRITE_STRIPE || unit >= OVERWRITE_OPERATORS;
 
     plan_fixture_chain(&plan, &header, tensors, ops, stages, pool, shapes, 2, one_stage);
     header.version = TIGRIS_SCHEMA_VERSION;
@@ -3208,6 +3216,24 @@ static tigris_exec_error_t run_banded(
                 .kernel_h = 3, .kernel_w = 3, .stride_h = 1, .stride_w = 1, .pad_top = 1,
                 .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .dilation_h = 1, .dilation_w = 1,
                 .group = 1};
+    }
+    const int32_t per_row[4] = {1, OVERWRITE_ROWS, 1, 1};
+    float constant[OVERWRITE_ROWS];
+    const tigris_weight_entry_t weight = {0, 0, sizeof(constant)};
+    const tigris_op_attribute_t attribute = {1, TIGRIS_OP_ATTR_CONSTANT_OPERAND, 20, 0};
+    uint8_t operand[20] = {1, 0, 0xFFu, 0xFFu};
+    if (unit == OVERWRITE_CONSTANT) {
+        for (int i = 0; i < OVERWRITE_ROWS; i++)
+            constant[i] = (float)i;
+        memcpy(operand + 4, per_row, sizeof(per_row));
+        ops[1].op_type = TIGRIS_OP_ADD;
+        ops[1].weight_idx = 0;
+        header.num_weights = 1;
+        plan.weight_entries = &weight;
+        plan.weight_blob = (const uint8_t *)constant;
+        plan.num_op_attributes = 1;
+        plan.op_attributes = &attribute;
+        plan.op_attribute_data = operand;
     }
     if (unit == OVERWRITE_CHAIN) {
         for (uint16_t i = 0; i < 2u; i++) {
@@ -3386,6 +3412,30 @@ static void test_exec_operator_overwrites_its_input(void)
                    TIGRIS_EXEC_ERR_MEM, "the rows ahead need room");
     TEST_ASSERT_EQ(run_overwrite(OVERWRITE_OPERATORS, 0u, least, slow, at, NULL, out, &stats),
                    TIGRIS_EXEC_ERR_MEM, "a plan without the flag keeps its input");
+}
+
+/* An operator whose constant varies by row runs in one call: over its input
+ * in bands it would read the constant's first rows in each of them, so where
+ * its output has no fast room of its own it goes to slow memory. */
+static void test_exec_operator_with_a_row_constant_runs_whole(void)
+{
+    printf("  test_exec_operator_with_a_row_constant_runs_whole...\n");
+    static const uint32_t at[3] = {0u, OVERWRITE_KEPT, OVERWRITE_KEPT + OVERWRITE_SIZE};
+    const uint32_t slow = OVERWRITE_SIZE + 2u * OVERWRITE_KEPT;
+    float expected[OVERWRITE_SIZE / 4], out[OVERWRITE_SIZE / 4];
+    tigris_exec_stats_t stats;
+    TEST_ASSERT_EQ(run_overwrite(OVERWRITE_CONSTANT, 0u, 4096u, 4096u, at, NULL, expected, &stats),
+                   TIGRIS_EXEC_OK, "the operators run beside their inputs");
+    for (uint32_t fast = OVERWRITE_SIZE + ALIGN_UP(2u * OVERWRITE_ROW); fast <= 2u * OVERWRITE_SIZE;
+         fast += TIGRIS_TENSOR_ALIGN) {
+        memset(out, 0, sizeof(out));
+        TEST_ASSERT_EQ(run_overwrite(OVERWRITE_CONSTANT, TIGRIS_FLAG_OVERWRITE_INPUTS, fast, slow,
+                                     at, NULL, out, &stats),
+                       TIGRIS_EXEC_OK, "the operator runs whole");
+        TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
+        TEST_ASSERT_EQ(stats.slow_overflow_count, fast < 2u * OVERWRITE_SIZE ? 1u : 0u,
+                       "its output takes slow memory where fast has no room");
+    }
 }
 
 /* The last stage of a chain stores the output of a padded pool and that of the
@@ -5145,6 +5195,7 @@ int main(void)
     test_exec_compact_slow_align();
     test_exec_overwrites_a_consumed_input();
     test_exec_operator_overwrites_its_input();
+    test_exec_operator_with_a_row_constant_runs_whole();
     test_exec_streams_its_input();
     test_exec_chain_stores_an_output_ahead_of_a_window();
     test_exec_slow_pool_moves_nothing();

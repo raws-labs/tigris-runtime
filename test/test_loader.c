@@ -1470,6 +1470,154 @@ static void test_band_input_extents(void)
     }
 }
 
+/* A stage over x [2, 8, 4, 3], tensor 0: a Relu into tensor 1, then an Add of
+ * a constant with the given shape into tensor 2. As a stripe or an HW tile
+ * the record bands 4 rows, by one column for the tile. As a chain, a second
+ * stage runs a Relu into tensor 3. */
+static uint8_t *build_band_constant_plan(int holder, const int32_t constant[4], uint32_t *out_size)
+{
+    const int chain = holder == EXTENT_CHAIN;
+    const int hw = holder == EXTENT_HW;
+    const uint32_t constant_bytes =
+        (uint32_t)(constant[0] * constant[1] * constant[2] * constant[3]) * (uint32_t)sizeof(float);
+    const uint32_t tensors_off = 144u;
+    const uint32_t ops_off = tensors_off + 4u * (uint32_t)sizeof(tigris_tensor_t);
+    const uint32_t stages_off = align4(ops_off + 3u * (uint32_t)sizeof(tigris_op_t));
+    const uint32_t tiles_off = align4(stages_off + 2u * (uint32_t)sizeof(tigris_stage_t));
+    const uint32_t index_off = align4(tiles_off + (uint32_t)sizeof(tigris_tile_plan_v11_t));
+    const uint32_t shapes_off = align4(index_off + 15u * (uint32_t)sizeof(uint16_t));
+    const uint32_t strings_off = shapes_off + 4u * (uint32_t)sizeof(int32_t);
+    const uint32_t weights_off = align4(strings_off + 1u);
+    const uint32_t attrs_off = weights_off + (uint32_t)sizeof(tigris_weight_entry_t) + constant_bytes;
+    const uint32_t plan_size = attrs_off + 4u + (uint32_t)sizeof(tigris_op_attribute_t) + 20u +
+                               (uint32_t)sizeof(tigris_memory_t);
+    uint8_t *buf = calloc(1, plan_size);
+    if (!buf)
+        return NULL;
+
+    plan_builder_t builder = plan_builder_begin(buf, plan_size, TIGRIS_SCHEMA_VERSION);
+    tigris_file_header_t *hdr = builder.header;
+    hdr->num_tensors = chain ? 4u : 3u;
+    hdr->num_ops = chain ? 3u : 2u;
+    hdr->num_stages = chain ? 2u : 1u;
+    hdr->num_tile_plans = chain ? 0u : 1u;
+    hdr->num_weights = 1;
+    hdr->model_io_off = 6;
+    hdr->num_model_inputs = 1;
+    hdr->num_model_outputs = 1;
+    uint32_t section = 0u;
+    plan_builder_section(&builder, section++, TIGRIS_SEC_TENSORS, tensors_off);
+    plan_builder_section(&builder, section++, TIGRIS_SEC_OPS, ops_off);
+    plan_builder_section(&builder, section++, TIGRIS_SEC_STAGES, stages_off);
+    if (!chain)
+        plan_builder_section(&builder, section++, TIGRIS_SEC_TILE_PLANS, tiles_off);
+    plan_builder_section(&builder, section++, TIGRIS_SEC_INDEX_POOL, index_off);
+    plan_builder_section(&builder, section++, TIGRIS_SEC_SHAPE_POOL, shapes_off);
+    plan_builder_section(&builder, section++, TIGRIS_SEC_STRINGS, strings_off);
+    plan_builder_section(&builder, section++, TIGRIS_SEC_WEIGHTS, weights_off);
+    plan_builder_section(&builder, section, TIGRIS_SEC_OP_ATTRIBUTES, attrs_off);
+    plan_finish(buf);
+
+    static const int32_t shape[4] = {2, 8, 4, 3};
+    memcpy(buf + shapes_off, shape, sizeof(shape));
+    tigris_tensor_t *tensors = (tigris_tensor_t *)(buf + tensors_off);
+    for (uint16_t i = 0; i < hdr->num_tensors; i++) {
+        tensors[i].size_bytes = 192u * (uint32_t)sizeof(float);
+        tensors[i].ndim = 4;
+        tensors[i].dtype = 1;
+        tensors[i].quant_param_idx = TIGRIS_NO_QUANT_PARAM;
+    }
+    tensors[0].flags = TIGRIS_TENSOR_MODEL_INPUT;
+    tensors[hdr->num_tensors - 1u].flags = TIGRIS_TENSOR_MODEL_OUTPUT;
+
+    /* Index pool: each op's input and output, the model input and output,
+     * then stage 0's ops, input and output and stage 1's. */
+    const uint16_t pool[15] = {0, 1, 1, 2, 2, 3, 0, chain ? 3u : 2u, 0, 1, 0, 2, 2, 2, 3};
+    memcpy(buf + index_off, pool, sizeof(pool));
+    tigris_op_t *ops = (tigris_op_t *)(buf + ops_off);
+    for (uint16_t j = 0; j < hdr->num_ops; j++) {
+        ops[j].op_type = j == 1u ? TIGRIS_OP_ADD : TIGRIS_OP_RELU;
+        ops[j].num_inputs = 1;
+        ops[j].num_outputs = 1;
+        ops[j].stage = j < 2u ? 0u : 1u;
+        ops[j].inputs_off = (uint16_t)(2u * j);
+        ops[j].outputs_off = (uint16_t)(2u * j + 1u);
+        ops[j].weight_idx = j == 1u ? 0u : TIGRIS_NO_WEIGHT;
+        ops[j].bias_idx = TIGRIS_NO_WEIGHT;
+    }
+    tigris_stage_t *stages = (tigris_stage_t *)(buf + stages_off);
+    for (uint16_t s = 0; s < hdr->num_stages; s++) {
+        stages[s].ops_off = s == 0u ? 8u : 12u;
+        stages[s].ops_count = s == 0u ? 2u : 1u;
+        stages[s].inputs_off = s == 0u ? 10u : 13u;
+        stages[s].inputs_count = 1;
+        stages[s].outputs_off = s == 0u ? 11u : 14u;
+        stages[s].outputs_count = 1;
+        stages[s].tile_plan_idx = TIGRIS_NO_TILE_PLAN;
+        stages[s].chain_id = TIGRIS_NO_CHAIN;
+    }
+    if (chain) {
+        chain_plan_link(buf, 0, 2);
+    } else {
+        tigris_tile_plan_v11_t *tile = (tigris_tile_plan_v11_t *)(buf + tiles_off);
+        stages[0].tile_plan_idx = 0;
+        tile->choices.tileable = 1;
+        tile->choices.axis = hw ? TIGRIS_TILE_AXIS_HW : TIGRIS_TILE_AXIS_HEIGHT_OR_LENGTH;
+        tile->choices.tiled_peak_bytes = 4096u;
+        tile->choices.output_band_extent = 4u;
+        tile->choices.output_width_extent = hw ? 1u : 0u;
+        tile->facts = (tigris_tile_facts_t){
+            .tile_extent = 4u, .num_tiles = hw ? 8u : 2u, .original_extent = 8u, .halo = 0u,
+            .band_axis = 1u, .band = hw ? TIGRIS_BAND_KIND_HW : TIGRIS_BAND_KIND_STRIPE};
+    }
+
+    const tigris_weight_entry_t weight = {0, 0, constant_bytes};
+    memcpy(buf + weights_off, &weight, sizeof(weight));
+    const uint16_t count = 1;
+    memcpy(buf + attrs_off, &count, sizeof(count));
+    const tigris_op_attribute_t attribute = {1, TIGRIS_OP_ATTR_CONSTANT_OPERAND, 20, 0};
+    memcpy(buf + attrs_off + 4u, &attribute, sizeof(attribute));
+    const uint8_t operand[4] = {1, 0, 0xFFu, 0xFFu};
+    memcpy(buf + attrs_off + 4u + sizeof(attribute), operand, sizeof(operand));
+    memcpy(buf + attrs_off + 8u + sizeof(attribute), constant, 4u * sizeof(int32_t));
+    *out_size = plan_size;
+    return buf;
+}
+
+/* A stripe, an HW tile and a chain hand a constant operand to the kernel
+ * whole, so the loader refuses one that varies along an axis they cut or
+ * ahead of it, and one the kernel cannot repeat over the band. */
+static void test_band_reads_its_constant_whole(void)
+{
+    printf("  test_band_reads_its_constant_whole...\n");
+    static const struct {
+        int32_t constant[4];
+        int stripe, hw;             /* whether each takes it; a chain cuts what a stripe cuts */
+        const char *name;
+    } cases[] = {
+        {{1, 1, 1, 3}, 1, 1, "one value per channel"},
+        {{1, 1, 4, 3}, 1, 0, "one row of values"},
+        {{1, 8, 4, 3}, 0, 0, "one image for the whole batch"},
+        {{1, 8, 1, 1}, 0, 0, "one value per row"},
+        {{2, 1, 1, 1}, 0, 0, "one value per batch entry"},
+        {{1, 1, 4, 1}, 0, 0, "one value per column"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int holder = EXTENT_STRIPE; holder <= EXTENT_CHAIN; holder++) {
+            const int taken = holder == EXTENT_HW ? cases[i].hw : cases[i].stripe;
+            const tigris_error_t refused = holder == EXTENT_CHAIN ? TIGRIS_ERR_CHAIN_BAND : TIGRIS_ERR_TILE_BAND;
+            tigris_plan_t plan;
+            uint32_t size = 0;
+            uint8_t *buf = build_band_constant_plan(holder, cases[i].constant, &size);
+            TEST_ASSERT(buf != NULL, "band constant plan allocation");
+            if (!buf)
+                return;
+            TEST_ASSERT_EQ(tigris_plan_load(buf, size, &plan), taken ? TIGRIS_OK : refused, cases[i].name);
+            free(buf);
+        }
+    }
+}
+
 /* The two stripes of test_band_input_extents that load, run in a fast arena
  * that holds a band but not the stage, against a C reference: a and b equal
  * Relu(x) and Relu(y), or Relu(x) and Relu(x) + y with y one row high. */
@@ -8220,6 +8368,7 @@ int main(void)
     test_untiled_stage_off_its_band_runs_whole();
     test_band_input_extents();
     test_band_input_extents_run();
+    test_band_reads_its_constant_whole();
     test_lone_band_op();
     test_chain_member_runs_from_its_head();
     test_stage_schedule_guards();

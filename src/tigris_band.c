@@ -104,14 +104,15 @@ static int constant_is_dense(
         (uint64_t)tigris_tensor_elements(output) * element;
 }
 
-/* Whether a binary operator's constant operand reads alike in every row. A row
- * band hands the constant to the kernel whole and unshifted, so one that
- * varies along the rows or the batch meets the wrong rows. Such an operator
- * takes the leading band, which offsets the constant. Mirrors
- * _constant_repeats_every_row in the compiler. */
-static int constant_repeats_every_row(
+/* Whether a band may hand a binary operator's constant operand to the kernel
+ * whole and unshifted: the kernel repeats the constant, which holds one run of
+ * the output's innermost axes, and the band cuts none of them. `axis` is the
+ * innermost axis the band cuts. Any other constant meets the wrong elements or
+ * is refused by the kernel, and only the leading band offsets it. Mirrors
+ * _reads_constants_whole in the compiler. */
+static int reads_constant_whole(
     const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
-    const tigris_tensor_t *output)
+    const tigris_tensor_t *output, uint8_t axis)
 {
     if (!tigris_binary_op(op->op_type) || op->weight_idx == TIGRIS_NO_WEIGHT)
         return 1;
@@ -124,16 +125,19 @@ static int constant_repeats_every_row(
     if (attr != NULL && len != TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN) {
         if (len != TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN + 4u * output->ndim)
             return 0;
-        for (uint8_t a = 0u; a + 1u < output->ndim; a++) {
+        const int32_t *shape = tigris_tensor_shape(plan, output);
+        int varies = 0;
+        for (uint8_t a = 0u; a < output->ndim; a++) {
             int32_t extent = 0;
             memcpy(&extent, attr + TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN + 4u * a, sizeof(extent));
-            if (extent != 1)
+            varies |= extent != 1;
+            if (varies && (a <= axis || extent != shape[a]))
                 return 0;
         }
         return 1;
     }
-    /* The short form is one value, one per column, or one per element, told
-     * apart by length; only the last varies along the rows. */
+    /* The short form is one value, one per channel, or one per element, told
+     * apart by length; the last does not repeat. */
     return !constant_is_dense(plan, op, op_index, output);
 }
 
@@ -183,7 +187,9 @@ int tigris_stage_row_band(const tigris_plan_t *plan, const tigris_stage_t *stage
         int32_t b;
         int32_t r;
         if (!tigris_tensor_row_view(plan, out, &b, &r, &cols) ||
-            b != batch || r != rows || (!loader && !constant_repeats_every_row(plan, op, sops[j], out)))
+            b != batch || r != rows)
+            return 0;
+        if (!loader && !reads_constant_whole(plan, op, sops[j], out, (uint8_t)(out->ndim - 2u)))
             return 0;
         /* A row view accepts a rank-3 [1, rows, cols] as the same memory, but
          * kern_fully_connected reads its channel count out of y_shape[1],
@@ -1096,8 +1102,9 @@ static int reads_the_band(const tigris_plan_t *plan, const tigris_stage_t *stage
  * and each move takes from the moving op's output. So a tensor is on the band
  * only with those extents, and every op output has them. The one exception is
  * an operand one row high of a binary op in the height stripe, which loads it
- * whole and reads it as a broadcast. Mirrors _ops_read_the_running_band in
- * the compiler.
+ * whole and reads it as a broadcast. No executor offsets a constant operand,
+ * so it has to read alike all over the band (reads_constant_whole). Mirrors
+ * _ops_read_the_running_band in the compiler.
  *
  * A lone op that keeps its rows independent (tigris_op_independent_band) is
  * banded by its own kernel instead: the stripe hands it the band's rows of
@@ -1142,6 +1149,10 @@ int tigris_stage_reads_its_band(const tigris_plan_t *plan, const tigris_stage_t 
         } else if (on_band != op->num_inputs) {
             return 0;
         }
+        if (op->num_outputs > 0u &&
+            !reads_constant_whole(plan, op, sops[j], &plan->tensors[outs[0]],
+                                  holder == TIGRIS_BAND_HELD_BY_HW_TILE ? 2u : 1u))
+            return 0;
         if (op->num_outputs > 0u && moves_the_band(plan, op, holder))
             extents = outs[0];
         for (uint8_t k = 0; k < op->num_outputs; k++) {

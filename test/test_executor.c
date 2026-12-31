@@ -3130,7 +3130,8 @@ static void test_exec_compaction_preserves_data(void)
 }
 
 typedef enum {
-    OVERWRITE_CHAIN, OVERWRITE_STRIPE, OVERWRITE_WHOLE, OVERWRITE_OPERATORS, OVERWRITE_CONSTANT
+    OVERWRITE_CHAIN, OVERWRITE_STRIPE, OVERWRITE_WHOLE, OVERWRITE_OPERATORS, OVERWRITE_CONSTANT,
+    OVERWRITE_TRANSPOSED
 } overwrite_unit_t;
 
 enum {
@@ -3163,11 +3164,11 @@ static int supply_rows(void *ctx, int32_t first_row, int32_t rows, void *dst)
 
 /* Two 3x3 max pools, t0 -> t1 -> t2, as a chain or as two stages that run
  * whole, or a pool and a Relu in one stage, banded or whole, or a pool and an
- * Add of one value per row in one stage that runs whole. Tensors 3 and 4
- * are model inputs and outputs, which the run keeps in slow memory. They and
- * t0 lie at offsets `at` in a pool of slow_size bytes, or t0 in `outside`
- * where that is given, or nowhere with TIGRIS_FLAG_STREAM_INPUT, which takes
- * its rows from `source`. */
+ * Add of one value per row or a transposed convolution in one stage that runs
+ * whole. Tensors 3 and 4 are model inputs and outputs, which the run keeps in
+ * slow memory. They and t0 lie at offsets `at` in a pool of slow_size bytes, or
+ * t0 in `outside` where that is given, or nowhere with
+ * TIGRIS_FLAG_STREAM_INPUT, which takes its rows from `source`. */
 static tigris_exec_error_t run_banded(
     overwrite_unit_t unit, uint32_t flags, uint32_t fast_size, uint32_t slow_size,
     const uint32_t at[3], float *outside, row_source_t *source, float *output,
@@ -3234,6 +3235,16 @@ static tigris_exec_error_t run_banded(
         plan.num_op_attributes = 1;
         plan.op_attributes = &attribute;
         plan.op_attribute_data = operand;
+    }
+    if (unit == OVERWRITE_TRANSPOSED) {
+        for (int i = 0; i < 9; i++)
+            constant[i] = (float)(i + 1);
+        ops[1].op_type = TIGRIS_OP_CONV_TRANSPOSE;
+        ops[1].spatial = ops[0].spatial;
+        ops[1].weight_idx = 0;
+        header.num_weights = 1;
+        plan.weight_entries = &weight;
+        plan.weight_blob = (const uint8_t *)constant;
     }
     if (unit == OVERWRITE_CHAIN) {
         for (uint16_t i = 0; i < 2u; i++) {
@@ -3415,26 +3426,29 @@ static void test_exec_operator_overwrites_its_input(void)
 }
 
 /* An operator whose constant varies by row runs in one call: over its input
- * in bands it would read the constant's first rows in each of them, so where
- * its output has no fast room of its own it goes to slow memory. */
-static void test_exec_operator_with_a_row_constant_runs_whole(void)
+ * in bands it would read the constant's first rows in each of them. So does a
+ * transposed convolution, whose output rows are not a stripe of its input's.
+ * Where the output has no fast room of its own it goes to slow memory. */
+static void test_exec_operator_without_row_bands_runs_whole(void)
 {
-    printf("  test_exec_operator_with_a_row_constant_runs_whole...\n");
+    printf("  test_exec_operator_without_row_bands_runs_whole...\n");
     static const uint32_t at[3] = {0u, OVERWRITE_KEPT, OVERWRITE_KEPT + OVERWRITE_SIZE};
     const uint32_t slow = OVERWRITE_SIZE + 2u * OVERWRITE_KEPT;
     float expected[OVERWRITE_SIZE / 4], out[OVERWRITE_SIZE / 4];
     tigris_exec_stats_t stats;
-    TEST_ASSERT_EQ(run_overwrite(OVERWRITE_CONSTANT, 0u, 4096u, 4096u, at, NULL, expected, &stats),
-                   TIGRIS_EXEC_OK, "the operators run beside their inputs");
-    for (uint32_t fast = OVERWRITE_SIZE + ALIGN_UP(2u * OVERWRITE_ROW); fast <= 2u * OVERWRITE_SIZE;
-         fast += TIGRIS_TENSOR_ALIGN) {
-        memset(out, 0, sizeof(out));
-        TEST_ASSERT_EQ(run_overwrite(OVERWRITE_CONSTANT, TIGRIS_FLAG_OVERWRITE_INPUTS, fast, slow,
-                                     at, NULL, out, &stats),
-                       TIGRIS_EXEC_OK, "the operator runs whole");
-        TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
-        TEST_ASSERT_EQ(stats.slow_overflow_count, fast < 2u * OVERWRITE_SIZE ? 1u : 0u,
-                       "its output takes slow memory where fast has no room");
+    for (int unit = OVERWRITE_CONSTANT; unit <= OVERWRITE_TRANSPOSED; unit++) {
+        TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, 0u, 4096u, 4096u, at, NULL, expected, &stats),
+                       TIGRIS_EXEC_OK, "the operators run beside their inputs");
+        for (uint32_t fast = OVERWRITE_SIZE + ALIGN_UP(2u * OVERWRITE_ROW); fast <= 2u * OVERWRITE_SIZE;
+             fast += TIGRIS_TENSOR_ALIGN) {
+            memset(out, 0, sizeof(out));
+            TEST_ASSERT_EQ(run_overwrite((overwrite_unit_t)unit, TIGRIS_FLAG_OVERWRITE_INPUTS, fast, slow,
+                                         at, NULL, out, &stats),
+                           TIGRIS_EXEC_OK, "the operator runs whole");
+            TEST_ASSERT(memcmp(out, expected, sizeof(out)) == 0, "the output is the same");
+            TEST_ASSERT_EQ(stats.slow_overflow_count, fast < 2u * OVERWRITE_SIZE ? 1u : 0u,
+                           "its output takes slow memory where fast has no room");
+        }
     }
 }
 
@@ -5195,7 +5209,7 @@ int main(void)
     test_exec_compact_slow_align();
     test_exec_overwrites_a_consumed_input();
     test_exec_operator_overwrites_its_input();
-    test_exec_operator_with_a_row_constant_runs_whole();
+    test_exec_operator_without_row_bands_runs_whole();
     test_exec_streams_its_input();
     test_exec_chain_stores_an_output_ahead_of_a_window();
     test_exec_slow_pool_moves_nothing();

@@ -589,7 +589,16 @@ static void move_tensor(tigris_mem_t *mem, const arena_t *arena, uint16_t tidx,
 {
     uint8_t *dst = arena->base + to;
     const uint8_t *src = (const uint8_t *)mem->tensor_ptrs[tidx];
-    memmove(dst, src, size);
+    uint32_t left = size;
+    if ((uintptr_t)dst > (uintptr_t)src) {
+        /* Upward in pieces that do not overlap: memmove may go byte by byte there. */
+        const uintptr_t gap = (uintptr_t)dst - (uintptr_t)src;
+        while (left > gap) {
+            left -= (uint32_t)gap;
+            memcpy(dst + left, src + left, (size_t)gap);
+        }
+    }
+    memmove(dst, src, left);
     TIGRIS_TRACE_EMIT(mem, TIGRIS_TRACE_MOVE,
         arena->base == mem->fast_base ? TIGRIS_TRACE_POOL_FAST : TIGRIS_TRACE_POOL_SLOW,
         tidx, TIGRIS_TRACE_NONE_U16, to,

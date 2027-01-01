@@ -262,6 +262,16 @@ static int adapt_depthwise_conv2d(
     cmsis_nn_dw_conv_params dw_params;
     cmsis_dw_setup(op, &input_dims, &output_dims, v.pad_top, v.pad_left,
                    &dw_params, &filter_dims);
+    /* A 1D signal is a column one element wide. The same bytes read as one
+     * row take CMSIS-NN fewer instructions. */
+    if (C > 1 && v.in_w == 1 && v.out_w == 1 && filter_dims.w == 1 && v.pad_left == 0) {
+        input_dims.w = input_dims.h; input_dims.h = 1;
+        output_dims.w = output_dims.h; output_dims.h = 1;
+        filter_dims.w = filter_dims.h; filter_dims.h = 1;
+        dw_params.stride.w = dw_params.stride.h; dw_params.stride.h = 1;
+        dw_params.dilation.w = dw_params.dilation.h; dw_params.dilation.h = 1;
+        dw_params.padding.w = dw_params.padding.h; dw_params.padding.h = 0;
+    }
     dw_params.input_offset = in_qp ? -in_qp->zero_point : 0;
     dw_params.output_offset = out_qp ? out_qp->zero_point : 0;
     dw_params.activation = (cmsis_nn_activation){ .min = op->act_min, .max = op->act_max };

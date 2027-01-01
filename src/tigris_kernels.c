@@ -1423,6 +1423,7 @@ static int movement_gather(const tigris_plan_t *plan, const tigris_op_t *op,
     uint32_t outer = movement_product(shape, batch, axis);
     uint32_t inner = movement_product(shape, (uint8_t)(axis + 1u), rank);
     uint32_t per_batch = count / batches;
+    const size_t width = (size_t)inner * element;
     for (uint32_t b = 0u; b < batches; b++) {
         for (uint32_t o = 0u; o < outer; o++) {
             for (uint32_t n = 0u; n < per_batch; n++) {
@@ -1430,10 +1431,12 @@ static int movement_gather(const tigris_plan_t *plan, const tigris_op_t *op,
                 memcpy(&coordinate, indices + ((size_t)b * per_batch + n) * 4u, 4u);
                 if (table && coordinate < 0) coordinate += shape[axis];
                 if (coordinate < 0 || coordinate >= shape[axis]) return -1;
-                size_t from = ((size_t)b * outer + o) * (uint32_t)shape[axis] + (uint32_t)coordinate;
-                size_t to = ((size_t)b * outer + o) * per_batch + n;
-                memcpy(output + to * inner * element, input + from * inner * element, (size_t)inner * element);
+                const uint8_t *from = input + (size_t)(uint32_t)coordinate * width;
+                if (width == 1u) *output = *from;
+                else memcpy(output, from, width);
+                output += width;
             }
+            input += (size_t)(uint32_t)shape[axis] * width;
         }
     }
     return 0;
@@ -1520,8 +1523,12 @@ int tigris_movement_execute(const tigris_plan_t *plan, const tigris_op_t *op,
     if (op->op_type == TIGRIS_OP_STRIDED_SLICE && length > (uint32_t)source->ndim * 12u)
         shrink = (uint32_t)metadata[3u * source->ndim];
     if (shrink == 0u && target->ndim != source->ndim) return -1;
-    for (uint32_t i = 0u; i < independent_band_numel(plan, out_idx, mem); i++) {
+    const uint32_t count = independent_band_numel(plan, out_idx, mem);
+    const uint8_t last = (uint8_t)(source->ndim - 1u);
+    for (uint32_t i = 0u, run; i < count; i += run) {
         uint32_t rest = i;
+        /* Elements from here on that lie next to each other in the input too. */
+        run = 1u;
         size_t offset = 0u, stride = 1u;
         uint8_t out_axis = target->ndim;
         for (uint8_t a = source->ndim; a > 0u; a--) {
@@ -1534,19 +1541,24 @@ int tigris_movement_execute(const tigris_plan_t *plan, const tigris_op_t *op,
                 rest /= (uint32_t)out_shape[out_axis];
             }
             if (op->op_type == TIGRIS_OP_STRIDED_SLICE) {
+                if (d == last && shrink == 0u && metadata[3u * d + 2u] == 1)
+                    run = (uint32_t)(out_shape[d] - coordinate);
                 coordinate = metadata[3u * d] + coordinate * metadata[3u * d + 2u];
             } else if (op->op_type == TIGRIS_OP_MIRROR_PAD) {
                 coordinate -= metadata[1u + 2u * d];
+                if (d == last && coordinate >= 0 && coordinate < shape[d])
+                    run = (uint32_t)(shape[d] - coordinate);
                 if (coordinate < 0) coordinate = -coordinate - metadata[0];
                 else if (coordinate >= shape[d]) coordinate = (int64_t)2 * shape[d] - 2 + metadata[0] - coordinate;
             } else if (op->op_type == TIGRIS_OP_REVERSE_V2) {
                 if (((uint32_t)metadata[0] & (1u << d)) != 0u) coordinate = shape[d] - 1 - coordinate;
+                else if (d == last) run = (uint32_t)(shape[d] - coordinate);
             } else return -1;
             if (coordinate < 0 || coordinate >= shape[d]) return -1;
             offset += (size_t)coordinate * stride;
             stride *= (uint32_t)shape[d];
         }
-        memcpy(output + (size_t)i * element, input + offset * element, element);
+        memcpy(output + (size_t)i * element, input + offset * element, (size_t)run * element);
     }
     return 0;
 }

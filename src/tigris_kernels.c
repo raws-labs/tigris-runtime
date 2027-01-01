@@ -1525,10 +1525,11 @@ int tigris_movement_execute(const tigris_plan_t *plan, const tigris_op_t *op,
     if (shrink == 0u && target->ndim != source->ndim) return -1;
     const uint32_t count = independent_band_numel(plan, out_idx, mem);
     const uint8_t last = (uint8_t)(source->ndim - 1u);
-    for (uint32_t i = 0u, run; i < count; i += run) {
+    uint32_t i = 0u;
+    while (i < count) {
         uint32_t rest = i;
         /* Elements from here on that lie next to each other in the input too. */
-        run = 1u;
+        uint32_t run = 1u;
         size_t offset = 0u, stride = 1u;
         uint8_t out_axis = target->ndim;
         for (uint8_t a = source->ndim; a > 0u; a--) {
@@ -1559,6 +1560,7 @@ int tigris_movement_execute(const tigris_plan_t *plan, const tigris_op_t *op,
             stride *= (uint32_t)shape[d];
         }
         memcpy(output + (size_t)i * element, input + offset * element, (size_t)run * element);
+        i += run;
     }
     return 0;
 }

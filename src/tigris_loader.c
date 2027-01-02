@@ -13,6 +13,7 @@
 #include "tigris_op_contract.h"
 
 #include "tigris_transpose_band.h"
+#include "tigris_iface_internal.h"
 
 #include <math.h>
 #include <string.h>
@@ -1488,7 +1489,7 @@ static tigris_error_t validate_contract_leaky_relu(const tigris_plan_t *plan,
         const tigris_quant_param_t *q = &plan->quant_params[output->quant_param_idx];
         if ((op->op_type == TIGRIS_OP_LOG_SOFTMAX &&
              (q->scale != 0.0625f || q->zero_point != 127)) ||
-            (op->op_type == TIGRIS_OP_L2_NORMALIZATION &&
+            (op->op_type == TIGRIS_OP_L2_NORMALIZATION && !tigris_plan_quantizes_ties_even(plan) &&
              (q->scale != 0.0078125f || q->zero_point != 0)))
             return TIGRIS_ERR_BAD_OPERATOR;
     }

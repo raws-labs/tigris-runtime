@@ -2455,6 +2455,29 @@ static void test_normalization_s8_domains(void)
     test_qp[oq].scale = 1.0f / 256.0f;
     TEST_ASSERT(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL) != 0,
                 "L2Normalization rejects a noncanonical output scale");
+
+    /* A plan from an ONNX model states the output's encoding: 3/5 and 4/5, then
+     * the same over a norm floor of 10, and a vector of zeros. */
+    static const int8_t sides[3] = {3, -4, 0};
+    test_header.version = TIGRIS_SCHEMA_VERSION_QUANTIZE_RULE;
+    test_header.flags = TIGRIS_FLAG_QUANTIZE_TIES_EVEN;
+    test_shapes[test_tensors[x].shape_off + 1] = 3;
+    test_shapes[test_tensors[y].shape_off + 1] = 3;
+    test_tensors[x].size_bytes = test_tensors[y].size_bytes = 3;
+    test_qp[iq].scale = 1.0f;
+    test_qp[iq].zero_point = 0;
+    test_qp[oq].scale = 0.01f;
+    test_qp[oq].zero_point = -7;
+    memcpy(input, sides, sizeof(sides));
+    TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL), 0,
+                   "L2Normalization writes the output encoding an ONNX model states");
+    TEST_ASSERT_EQ(output[0], 53, "3 / 5 at scale 0.01 and zero point -7");
+    TEST_ASSERT_EQ(output[1], -87, "-4 / 5 at scale 0.01 and zero point -7");
+    TEST_ASSERT_EQ(output[2], -7, "zero is the zero point");
+    memset(input, 0, sizeof(sides));
+    TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL), 0,
+                   "L2Normalization runs a vector of zeros");
+    TEST_ASSERT_EQ(output[1], -7, "a vector of zeros stays zero");
 }
 
 static void test_reduce_s8_domains(void)

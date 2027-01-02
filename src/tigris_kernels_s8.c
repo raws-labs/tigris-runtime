@@ -1747,11 +1747,16 @@ static int32_t elementwise_reciprocal(int32_t value, int *shift)
     return elementwise_shift_left(estimate, 1);
 }
 
+/* A zero denominator gives the quantized infinity of the numerator's sign, and
+ * 0 / 0 the lowest code, as ONNX Runtime does. */
 static int elementwise_divide(
     int32_t numerator, int32_t denominator, int32_t multiplier, int shift,
     int32_t zero, int8_t *output)
 {
-    if (denominator == 0) return 0;
+    if (denominator == 0) {
+        *output = numerator > 0 ? 127 : -128;
+        return 1;
+    }
     int32_t a = denominator < 0 ? -numerator : numerator;
     int32_t b = denominator < 0 ? -denominator : denominator;
     int reciprocal_shift;

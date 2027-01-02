@@ -1946,12 +1946,14 @@ static void test_elementwise_reference_goldens(void)
         }
         mem.tile.active = 0;
         if (gold->operation == TIGRIS_OP_DIV) {
-            int8_t invalid[768];
-            memcpy(invalid, gold->input_b, gold->count);
-            invalid[0] = (int8_t)gold->zeros[1];
-            pointers[b] = invalid;
-            TEST_ASSERT(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL) != 0,
-                        "zero centered divisor is rejected");
+            int8_t divisors[768];
+            memset(divisors, (int8_t)gold->zeros[1], gold->count);
+            pointers[b] = divisors;
+            TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL),
+                           0, "division by zero runs");
+            for (uint32_t i = 0; i < gold->count; i++)
+                TEST_ASSERT_EQ(actual[i], gold->input_a[i] > gold->zeros[0] ? 127 : -128,
+                               "division by zero saturates by the numerator's sign");
             pointers[b] = (void *)gold->input_b;
             test_qp[quant[2]].scale = gold->scales[0] / (gold->scales[1] * 1099511627776.0f);
             TEST_ASSERT(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL) != 0,

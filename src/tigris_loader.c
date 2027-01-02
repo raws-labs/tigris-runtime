@@ -127,17 +127,24 @@ static const tigris_tensor_t *op_first_input(const tigris_plan_t *plan, const ti
 
 /* Whether a binary operand of this shape broadcasts to the output: its rank
  * at most the output's, and each axis, aligned from the innermost, either 1
- * or the output's extent. */
+ * or the output's extent. Beyond TIGRIS_BROADCAST_MAX_RANK the kernels read
+ * only repeats over leading axes, which need no coordinates. */
 static int shape_broadcasts_to(const int32_t *shape, uint8_t ndim,
                                const tigris_plan_t *plan, const tigris_tensor_t *output)
 {
     const int32_t *out_shape = tigris_tensor_shape(plan, output);
+    int differs = 0;
     if (ndim > output->ndim)
         return 0;
-    for (uint8_t d = 0; d < ndim; d++) {
+    for (uint8_t a = ndim; a > 0u; a--) {
+        uint8_t d = (uint8_t)(a - 1u);
         int32_t extent = shape[d];
         int32_t target = out_shape[d + (uint8_t)(output->ndim - ndim)];
         if (extent <= 0 || (extent != 1 && extent != target))
+            return 0;
+        if (extent != target)
+            differs = 1;
+        if (differs && extent != 1 && output->ndim > TIGRIS_BROADCAST_MAX_RANK)
             return 0;
     }
     return 1;
@@ -834,19 +841,6 @@ static int dtype_matches_slot(uint8_t dtype, uint8_t role, uint8_t data_dtype)
     return role == 255u ? dtype == data_dtype || dtype == 6u || dtype == 9u : dtype == (role == 0u ? data_dtype : role);
 }
 
-/* General broadcasting follows the reference rank limit; leading repeats need no coordinates. */
-static int bool_broadcast_valid(const int32_t *shape, uint8_t ndim, const tigris_plan_t *plan,
-                                const tigris_tensor_t *output, uint8_t limit)
-{
-    if (output->ndim > 8u || !shape_broadcasts_to(shape, ndim, plan, output)) return 0;
-    if (output->ndim <= limit) return 1;
-    const int32_t *target = tigris_tensor_shape(plan, output);
-    uint8_t suffix = ndim;
-    while (suffix > 0u && shape[suffix - 1u] == target[output->ndim - ndim + suffix - 1u]) suffix--;
-    for (uint8_t i = 0; i < suffix; i++) if (shape[i] != 1) return 0;
-    return 1;
-}
-
 static tigris_error_t validate_contract_equal(const tigris_plan_t *plan,
                                          const tigris_op_t *op, uint16_t op_index)
 {
@@ -883,7 +877,6 @@ static tigris_error_t validate_contract_equal(const tigris_plan_t *plan,
     }
     if (y->ndim > 8u) return TIGRIS_ERR_BAD_OPERATOR;
     const uint8_t arity = type == TIGRIS_OP_SELECT_V2 ? 3u : 2u;
-    const uint8_t rank_limit = arity == 3u ? 5u : 4u;
     uint8_t len = 0u;
     const uint8_t *constant = tigris_op_attribute_data(plan, op_index, TIGRIS_OP_ATTR_CONSTANT_OPERAND, &len);
     const uint8_t data_dtype = x->dtype == 1u || y->dtype == 1u ? 1u : tigris_plan_data_dtype(plan);
@@ -898,15 +891,10 @@ static tigris_error_t validate_contract_equal(const tigris_plan_t *plan,
         const tigris_quant_param_t *q = NULL;
         if (constant != NULL && k == constant[0]) {
             if (!constant_operand_is_valid(plan, op, op_index, y, dtype, &q)) return TIGRIS_ERR_BAD_OPERATOR;
-            if (len > TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN) {
-                int32_t shape[8];
-                memcpy(shape, constant + TIGRIS_OP_ATTR_CONSTANT_OPERAND_LEN, 4u * y->ndim);
-                if (!bool_broadcast_valid(shape, y->ndim, plan, y, rank_limit)) return TIGRIS_ERR_BAD_OPERATOR;
-            }
         } else {
             const tigris_tensor_t *t = &plan->tensors[inputs[input_slot]];
             input_slot++;
-            if (!bool_broadcast_valid(tigris_tensor_shape(plan, t), t->ndim, plan, y, rank_limit)) return TIGRIS_ERR_BAD_OPERATOR;
+            if (!shape_broadcasts_to(tigris_tensor_shape(plan, t), t->ndim, plan, y)) return TIGRIS_ERR_BAD_OPERATOR;
             if (comparison && t->dtype != dtype) return TIGRIS_ERR_BAD_OPERATOR;
             q = tigris_tensor_quant(plan, t);
         }

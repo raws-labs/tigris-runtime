@@ -1003,8 +1003,6 @@ int tigris_binary_operands(
         }
         if ((out->data[k] == NULL) || !binary_operand_access(out, k, dims, y_dims, rank))
             return 0;
-        if (out->general[k] != 0u && rank > (count_inputs == 3u ? 5u : 4u))
-            return 0;
         if (mem->tile.active && mem->tile.row_tiled >= TIGRIS_BAND_AXIS_BASE) {
             if (rank > TIGRIS_BROADCAST_MAX_RANK) return 0;
             uint8_t band_axis = tigris_band_axis(plan, y, mem->tile.row_tiled);

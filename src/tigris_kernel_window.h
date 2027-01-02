@@ -92,6 +92,12 @@ typedef struct {
 int tigris_concat_geometry(const tigris_plan_t *plan, const tigris_op_t *op,
                            const tigris_mem_t *mem, tigris_concat_geometry_t *g);
 
+/** Copies the constant leading part of `op`, if it has one, into `output`.
+ * `element` is the size of one element in bytes. Returns the elements placed
+ * per position, 0 without a constant, or -1. */
+int tigris_concat_leading(const tigris_plan_t *plan, const tigris_op_t *op, const tigris_mem_t *mem,
+                          const tigris_concat_geometry_t *g, void *output, size_t element);
+
 /** Reads a float attribute of the op into `value`. Returns 1 when present, 0
  * when absent (value untouched), or -1 for a payload that is not one float. */
 int tigris_float_attribute(const tigris_plan_t *plan, uint16_t op_index,

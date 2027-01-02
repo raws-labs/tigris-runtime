@@ -2396,6 +2396,31 @@ int tigris_concat_geometry(const tigris_plan_t *plan, const tigris_op_t *op,
     return 0;
 }
 
+/* A constant leading part, which is how a learned token is prepended to a
+ * sequence. The plan names it as the operator's weight and the loader has
+ * already checked that its bytes are the ones the inputs leave over, so
+ * its extent is whatever they do not cover. */
+int tigris_concat_leading(const tigris_plan_t *plan, const tigris_op_t *op, const tigris_mem_t *mem,
+                          const tigris_concat_geometry_t *g, void *output, size_t element)
+{
+    const uint16_t *ins = tigris_op_inputs(plan, op);
+    const uint8_t *constant;
+    int leading = g->total;
+
+    if (op->weight_idx == TIGRIS_NO_WEIGHT)
+        return 0;
+    constant = (const uint8_t *)tigris_op_weight(plan, op);
+    for (int i = 0; i < op->num_inputs; i++)
+        leading -= tigris_tensor_shape(plan, &plan->tensors[ins[i]])[g->axis] * g->inner;
+    if (constant == NULL || mem->tile.active || leading <= 0)
+        return -1;
+    for (int p = 0; p < g->positions; p++) {
+        memcpy((uint8_t *)output + (size_t)p * (size_t)g->total * element,
+               constant + (size_t)p * (size_t)leading * element, (size_t)leading * element);
+    }
+    return leading;
+}
+
 static int kern_concat(
     const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
 {
@@ -2405,31 +2430,12 @@ static int kern_concat(
     float *Y = (float *)tigris_mem_tensor_ptr(mem, outs[0]);
 
     tigris_concat_geometry_t g;
-    int out_c_offset = 0;
     if (tigris_concat_geometry(plan, op, mem, &g) != 0)
         return -1;
 
-    /* A constant leading part, which is how a learned token is prepended to a
-     * sequence. The plan names it as the operator's weight and the loader has
-     * already checked that its bytes are the ones the inputs leave over, so
-     * its extent is whatever they do not cover. */
-    if (op->weight_idx != TIGRIS_NO_WEIGHT) {
-        const float *K = (const float *)tigris_op_weight(plan, op);
-        int leading = g.total;
-        if (K == NULL || mem->tile.active)
-            return -1;
-        for (int i = 0; i < op->num_inputs; i++) {
-            const tigris_tensor_t *part = &plan->tensors[ins[i]];
-            leading -= tigris_tensor_shape(plan, part)[g.axis] * g.inner;
-        }
-        if (leading <= 0)
-            return -1;
-        for (int q = 0; q < g.positions; q++) {
-            memcpy(Y + (size_t)q * g.total, K + (size_t)q * leading,
-                   (size_t)leading * sizeof(float));
-        }
-        out_c_offset = leading;
-    }
+    int out_c_offset = tigris_concat_leading(plan, op, mem, &g, Y, sizeof(float));
+    if (out_c_offset < 0)
+        return -1;
 
     for (int i = 0; i < op->num_inputs; i++) {
         const float *Xi = (const float *)tigris_mem_tensor_ptr(mem, ins[i]);

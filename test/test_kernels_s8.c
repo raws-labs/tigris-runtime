@@ -1573,6 +1573,32 @@ static void test_concat_s8_height(void)
                 "a tile across the joined axis is refused");
 }
 
+/* A constant in front holds codes at the output's scale; the input behind it is requantized. */
+static void test_concat_s8_constant_part(void)
+{
+    printf("  test_concat_s8_constant_part...\n");
+    plan_reset();
+    tigris_plan_t plan;
+    int32_t part[] = {1, 2, 1}, whole[] = {1, 2, 3};
+    const int8_t constant[] = {7, 8, 9, 10}, x[] = {3, -4}, expected[] = {7, 8, 6, 9, 10, -8};
+    uint16_t t_x = add_tensor(&plan, "x", part, 3, 3, 2, add_quant_param(0.5f, 0, 1, NULL, NULL));
+    uint16_t t_y = add_tensor(&plan, "y", whole, 3, 3, 6, add_quant_param(0.25f, 0, 1, NULL, NULL));
+    uint16_t ins[] = {t_x}, outs[] = {t_y};
+    one_op_s8(&plan, TIGRIS_OP_CONCAT, ins, 1, outs, 1, add_weight(constant, sizeof(constant), "c"));
+    test_ops[0].spatial.kernel_h = 2;
+
+    void *ptrs[MAX_TENSORS]; uint8_t fast[256], slow[16]; tigris_mem_t mem;
+    tigris_mem_init(&mem, ptrs, test_header.num_tensors, fast, sizeof(fast), slow, sizeof(slow));
+    tigris_mem_alloc_fast(&mem, t_x, 2); memcpy(ptrs[t_x], x, 2);
+    tigris_mem_alloc_fast(&mem, t_y, 6);
+    TEST_ASSERT_EQ(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL), 0, "constant part runs");
+    for (int i = 0; i < 6; i++)
+        TEST_ASSERT_EQ(((int8_t *)ptrs[t_y])[i], expected[i], "constant part value");
+    mem.tile.active = 1; mem.tile.out_h = 1; mem.tile.out_w = 1;
+    TEST_ASSERT(tigris_dispatch_kernel_s8(&plan, &test_ops[0], 0, &mem, NULL) != 0,
+                "a tile of a constant part is refused");
+}
+
 /* Two [1,2,2,4] inputs at scale 1e-6 joined on channels into scale 1.05e-6.
  * The scales differ by only 5e-8, and code 100 still becomes 95. */
 static void test_concat_s8_small_scales(void)
@@ -2635,6 +2661,7 @@ int main(void)
     test_mul_s8_tflite_rounding();
     test_split_s8_inner_axis();
     test_concat_s8_height();
+    test_concat_s8_constant_part();
     test_concat_s8_small_scales();
     test_passthrough_requant_ties_s8();
     test_float_result_ties_s8();

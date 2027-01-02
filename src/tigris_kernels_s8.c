@@ -1381,13 +1381,14 @@ static TIGRIS_KERNEL_NOINLINE int kern_concat_s8(
     int8_t *Y = (int8_t *)tigris_mem_tensor_ptr(mem, outs[0]);
 
     tigris_concat_geometry_t g;
-    int out_c_offset = 0;
-
-    /* A constant operand carries no scale or zero point in the plan, so an
-     * int8 concatenation cannot place one. The compiler keeps these float. */
-    if (op->weight_idx != TIGRIS_NO_WEIGHT || tigris_concat_geometry(plan, op, mem, &g) != 0)
-        return -1;
     int8_t codes[256];
+
+    if (tigris_concat_geometry(plan, op, mem, &g) != 0)
+        return -1;
+    /* A constant part holds codes at the encoding of the output. */
+    int out_c_offset = tigris_concat_leading(plan, op, mem, &g, Y, sizeof(int8_t));
+    if (out_c_offset < 0)
+        return -1;
 
     for (int i = 0; i < op->num_inputs; i++) {
         const int8_t *Xi = (const int8_t *)tigris_mem_tensor_ptr(mem, ins[i]);

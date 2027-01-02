@@ -1914,12 +1914,40 @@ static TIGRIS_KERNEL_NOINLINE int kern_elu_s8(
     return 0;
 }
 
+/* As the float32 kernel does it, in the output's own encoding. */
+static int l2_normalize_rows_f32(
+    const tigris_plan_t *plan, uint16_t op_index, const activation_s8_t *view)
+{
+    float epsilon = 1e-6f;
+    if (tigris_float_attribute(plan, op_index, TIGRIS_OP_ATTR_EPSILON, &epsilon) < 0) return -1;
+    for (uint32_t row = 0; row < view->count / view->width; row++) {
+        const int8_t *input = view->input + (size_t)row * view->width;
+        int8_t *output = view->output + (size_t)row * view->width;
+        int64_t sum = 0;
+        for (uint32_t c = 0; c < view->width; c++) {
+            int32_t centered = (int32_t)input[c] - view->input_quant->zero_point;
+            sum += (int64_t)centered * (int64_t)centered;
+        }
+        float norm = sqrtf((float)sum) * view->input_quant->scale;
+        if (norm < epsilon) norm = epsilon;
+        for (uint32_t c = 0; c < view->width; c++) {
+            float real = (float)((int32_t)input[c] - view->input_quant->zero_point) *
+                         view->input_quant->scale;
+            output[c] = tigris_plan_quantize_value(
+                plan, norm > 0.0f ? real / norm : 0.0f, view->output_quant);
+        }
+    }
+    return 0;
+}
+
 static TIGRIS_KERNEL_NOINLINE int kern_l2_normalization_s8(
-    const tigris_plan_t *plan, const tigris_op_t *op, tigris_mem_t *mem)
+    const tigris_plan_t *plan, const tigris_op_t *op, uint16_t op_index,
+    tigris_mem_t *mem)
 {
     activation_s8_t view;
-    if (!activation_s8_begin(plan, op, mem, &view) ||
-        view.output_quant->scale != 1.0f / 128.0f || view.output_quant->zero_point != 0) return -1;
+    if (!activation_s8_begin(plan, op, mem, &view)) return -1;
+    if (tigris_plan_quantizes_ties_even(plan)) return l2_normalize_rows_f32(plan, op_index, &view);
+    if (view.output_quant->scale != 1.0f / 128.0f || view.output_quant->zero_point != 0) return -1;
     for (uint32_t row = 0; row < view.count / view.width; row++) {
         const int8_t *input = view.input + (size_t)row * view.width;
         int8_t *output = view.output + (size_t)row * view.width;
@@ -3060,7 +3088,7 @@ int tigris_dispatch_kernel_s8(
     case TIGRIS_OP_LOG_SOFTMAX: return kern_log_softmax_s8(plan, op, mem);
 #endif
 #if TIGRIS_KERNEL_S8_L2_NORMALIZATION
-    case TIGRIS_OP_L2_NORMALIZATION: return kern_l2_normalization_s8(plan, op, mem);
+    case TIGRIS_OP_L2_NORMALIZATION: return kern_l2_normalization_s8(plan, op, op_index, mem);
 #endif
 #if TIGRIS_KERNEL_S8_MUL
     case TIGRIS_OP_MUL: return kern_mul_s8(plan, op, op_index, mem);
